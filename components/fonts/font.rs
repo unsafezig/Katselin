@@ -16,7 +16,8 @@ use euclid::default::{Point2D, Rect};
 use euclid::num::Zero;
 use font_types::NameId;
 use fonts_traits::FontDescriptor;
-use icu_locid::subtags::Language;
+use icu_locale_core::subtags::Language;
+use icu_properties::props::{EnumeratedProperty, GeneralCategory};
 use log::debug;
 use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::RwLock;
@@ -41,8 +42,8 @@ use style::values::computed::font::{
     FamilyName, FontFamilyNameSyntax, GenericFontFamily, SingleFontFamily,
 };
 use style::values::computed::{
-    FontFeatureSettings, FontStretch, FontStyle, FontSynthesis, FontVariantEastAsian,
-    FontVariantLigatures, FontVariantNumeric, FontWeight,
+    FontFeatureSettings, FontStyle, FontSynthesis, FontVariantEastAsian, FontVariantLigatures,
+    FontVariantNumeric, FontWeight, FontWidth,
 };
 use unicode_script::Script;
 use webrender_api::{FontInstanceFlags, FontInstanceKey, FontVariation};
@@ -180,20 +181,20 @@ pub trait PlatformFontMethods: Sized {
         }
 
         let weight = FontWeight::from_float(os2.us_weight_class() as f32);
-        let stretch = match os2.us_width_class() {
-            1 => FontStretch::ULTRA_CONDENSED,
-            2 => FontStretch::EXTRA_CONDENSED,
-            3 => FontStretch::CONDENSED,
-            4 => FontStretch::SEMI_CONDENSED,
-            5 => FontStretch::NORMAL,
-            6 => FontStretch::SEMI_EXPANDED,
-            7 => FontStretch::EXPANDED,
-            8 => FontStretch::EXTRA_EXPANDED,
-            9 => FontStretch::ULTRA_EXPANDED,
-            _ => FontStretch::NORMAL,
+        let width = match os2.us_width_class() {
+            1 => FontWidth::ULTRA_CONDENSED,
+            2 => FontWidth::EXTRA_CONDENSED,
+            3 => FontWidth::CONDENSED,
+            4 => FontWidth::SEMI_CONDENSED,
+            5 => FontWidth::NORMAL,
+            6 => FontWidth::SEMI_EXPANDED,
+            7 => FontWidth::EXPANDED,
+            8 => FontWidth::EXTRA_EXPANDED,
+            9 => FontWidth::ULTRA_EXPANDED,
+            _ => FontWidth::NORMAL,
         };
 
-        FontTemplateDescriptor::new(weight, stretch, style)
+        FontTemplateDescriptor::new(weight, width, style)
     }
 }
 
@@ -204,7 +205,7 @@ pub(crate) trait FontTableMethods {
     fn buffer(&self) -> &[u8];
     fn parse_as_specific_table<'a, Table>(&'a self) -> Result<Table, ReadError>
     where
-        Table: FontRead<'a>,
+        Table: FontRead<'a, Args = ()>,
     {
         Table::read(read_fonts::FontData::new(self.buffer()))
     }
@@ -242,9 +243,9 @@ impl FontMetrics {
     /// Whether or not the block metrics of the two `FontMetrics` instances differ in a way
     /// that requires the resulting block size of a containing inline box to change.
     pub fn block_metrics_meaningfully_differ(&self, other: &Self) -> bool {
-        self.ascent != other.ascent
-            || self.descent != other.descent
-            || self.line_gap != other.line_gap
+        self.ascent != other.ascent ||
+            self.descent != other.descent ||
+            self.line_gap != other.line_gap
     }
 }
 
@@ -271,7 +272,7 @@ impl malloc_size_of::MallocSizeOf for CachedShapeData {
 pub struct Font {
     pub(crate) handle: PlatformFont,
     pub(crate) template: FontTemplateRef,
-    pub metrics: Arc<FontMetrics>,
+    pub metrics: OnceLock<Arc<FontMetrics>>,
     pub descriptor: FontDescriptor,
 
     /// The data for this font. And the index of the font within the data (in case it's a TTC)
@@ -327,11 +328,11 @@ impl malloc_size_of::MallocSizeOf for Font {
         // TODO: Collect memory usage for platform fonts and for shapers.
         // This skips the template, because they are already stored in the template cache.
 
-        self.metrics.size_of(ops)
-            + self.descriptor.size_of(ops)
-            + self.cached_shape_data.read().size_of(ops)
-            + self
-                .font_instance_key
+        let metrics_size = self.metrics.get().map_or(0, |metrics| metrics.size_of(ops));
+        metrics_size +
+            self.descriptor.size_of(ops) +
+            self.cached_shape_data.read().size_of(ops) +
+            self.font_instance_key
                 .read()
                 .values()
                 .map(|key| key.size_of(ops))
@@ -371,12 +372,10 @@ impl Font {
             handle
         };
 
-        let metrics = Arc::new(handle.metrics());
-
         Ok(Font {
             handle,
             template,
-            metrics,
+            metrics: OnceLock::new(),
             descriptor,
             data_and_index: data
                 .map(|data| OnceLock::from(FontDataAndIndex { data, index: 0 }))
@@ -396,15 +395,19 @@ impl Font {
         self.template.identifier()
     }
 
+    pub fn metrics(&self) -> &Arc<FontMetrics> {
+        self.metrics.get_or_init(|| Arc::new(self.handle.metrics()))
+    }
+
     pub(crate) fn webrender_font_instance_flags(&self) -> FontInstanceFlags {
         self.handle.webrender_font_instance_flags()
     }
 
     pub(crate) fn has_color_bitmap_or_colr_table(&self) -> bool {
         *self.has_color_bitmap_or_colr_table.get_or_init(|| {
-            self.table_for_tag(SBIX).is_some()
-                || self.table_for_tag(CBDT).is_some()
-                || self.table_for_tag(COLR).is_some()
+            self.table_for_tag(SBIX).is_some() ||
+                self.table_for_tag(CBDT).is_some() ||
+                self.table_for_tag(COLR).is_some()
         })
     }
 
@@ -458,9 +461,9 @@ pub struct ShapingOptions {
     ///
     /// Letter spacing is not applied to all characters. Use [Self::letter_spacing_for_character] to
     /// determine the amount of spacing to apply.
-    pub letter_spacing: Option<Au>,
+    pub letter_spacing: Au,
     /// Spacing to add between each word. Corresponds to the CSS 2.1 `word-spacing` property.
-    pub word_spacing: Option<Au>,
+    pub word_spacing: Au,
     /// The Unicode script property of the characters in this run.
     pub script: Script,
     /// The preferred language, obtained from the `lang` attribute.
@@ -482,14 +485,14 @@ pub struct ShapingOptions {
 }
 
 impl ShapingOptions {
-    pub(crate) fn letter_spacing_for_character(&self, character: char) -> Option<Au> {
+    pub(crate) fn letter_spacing_for_character(&self, character: char) -> Au {
         // https://drafts.csswg.org/css-text/#letter-spacing-property
         // Letter spacing ignores invisible zero-width formatting characters (such as those from the Unicode Cf category).
         // Spacing must be added as if those characters did not exist in the document.
-        self.letter_spacing.filter(|_| {
-            icu_properties::maps::general_category().get(character)
-                != icu_properties::GeneralCategory::Format
-        })
+        if GeneralCategory::for_char(character) == GeneralCategory::Format {
+            return Au::zero();
+        }
+        self.letter_spacing
     }
 }
 
@@ -497,8 +500,8 @@ impl ShapingOptions {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct ShapeCacheEntry {
     text: String,
-    letter_spacing: Option<Au>,
-    word_spacing: Option<Au>,
+    letter_spacing: Au,
+    word_spacing: Au,
     script: Script,
     language: Language,
     font_features: Box<[(Tag, u32)]>,
@@ -509,7 +512,7 @@ impl Font {
     #[servo_tracing::instrument(name = "Font::shape_text", skip_all)]
     pub fn shape_text(&self, text: &str, options: &ShapingOptions) -> Arc<ShapedText> {
         let font_features =
-            compute_used_font_features(options, self.template.borrow().font_face_rule.as_ref())
+            compute_used_font_features(options, self.template.borrow().font_face_rule.as_deref())
                 .collect();
         let lookup_key = ShapeCacheEntry {
             text: text.to_owned(),
@@ -549,14 +552,14 @@ impl Font {
     ///
     /// Note: This will eventually be removed.
     pub fn can_do_fast_shaping(&self, text: &str, options: &ShapingOptions) -> bool {
-        options.script == Script::Latin
-            && !options.flags.contains(ShapingFlags::RTL_FLAG)
-            && *self.can_do_fast_shaping.get_or_init(|| {
-                self.table_for_tag(KERN).is_some()
-                    && self.table_for_tag(GPOS).is_none()
-                    && self.table_for_tag(GSUB).is_none()
-            })
-            && text.is_ascii()
+        options.script == Script::Latin &&
+            !options.flags.contains(ShapingFlags::RTL_FLAG) &&
+            *self.can_do_fast_shaping.get_or_init(|| {
+                self.table_for_tag(KERN).is_some() &&
+                    self.table_for_tag(GPOS).is_none() &&
+                    self.table_for_tag(GSUB).is_none()
+            }) &&
+            text.is_ascii()
     }
 
     /// Fast path for ASCII text that only needs simple horizontal LTR kerning.
@@ -720,7 +723,7 @@ impl Font {
         self.template
             .font_face_rule()
             .and_then(|font_face_rule| {
-                AtomicRef::filter_map(font_face_rule, |rule| rule.font_family.as_ref())
+                AtomicRef::filter_map(font_face_rule, |rule| rule.descriptors.font_family.as_ref())
             })
             .map(|font_family| font_family.name.clone())
             .or_else(|| {
@@ -820,8 +823,8 @@ impl FontGroup {
 
         let options = FallbackFontSelectionOptions::new(codepoint, next_codepoint, language);
 
-        let should_look_for_small_caps = self.descriptor.variant == font_variant_caps::T::SmallCaps
-            && options.character.is_ascii_lowercase();
+        let should_look_for_small_caps = self.descriptor.variant == font_variant_caps::T::SmallCaps &&
+            options.character.is_ascii_lowercase();
         let font_or_synthesized_small_caps = |font: FontRef| {
             if should_look_for_small_caps && font.synthesized_small_caps.is_some() {
                 return font.synthesized_small_caps.clone();
@@ -855,9 +858,9 @@ impl FontGroup {
         }
 
         let fallback_key = FallbackKey::new(&options);
-        if let Some(fallback) = self.fallbacks.read().get(&fallback_key)
-            && char_in_template(fallback.template.clone())
-            && font_has_glyph_and_presentation(fallback)
+        if let Some(fallback) = self.fallbacks.read().get(&fallback_key) &&
+            char_in_template(fallback.template.clone()) &&
+            font_has_glyph_and_presentation(fallback)
         {
             return font_or_synthesized_small_caps(fallback.clone());
         }
@@ -878,8 +881,8 @@ impl FontGroup {
         let first_font = self.first(font_context);
         if let Some(fallback) = first_font
             .as_ref()
-            .and_then(|font| font.find_fallback_using_system_font_api(&options))
-            && font_has_glyph_and_presentation(&fallback)
+            .and_then(|font| font.find_fallback_using_system_font_api(&options)) &&
+            font_has_glyph_and_presentation(&fallback)
         {
             return Some(fallback);
         }
@@ -1170,7 +1173,9 @@ fn compute_variations(
     if let Some(font_face_rule) = &font_face_rule {
         // Step 6. If the font is defined via an @font-face rule, the font variations implied by the font-variation-settings
         // descriptor in the @font-face rule are applied.
-        if let Some(variation_settings) = font_face_rule.font_variation_settings.as_ref() {
+        if let Some(variation_settings) =
+            font_face_rule.descriptors.font_variation_settings.as_ref()
+        {
             variation_settings
                 .0
                 .iter()
@@ -1194,8 +1199,7 @@ fn compute_variations(
     //
     // If the selected font is defined in an @font-face rule, then the values applied at this step should be clamped
     // to the value of the font-weight, font-width, and font-style descriptors in that @font-face rule.
-    // TODO: Clamp weight/stretch to the descriptors from the @font-face rule, if any
-    // NOTE: font-stretch is a legacy alias to font-width
+    // TODO: Clamp weight/width to the descriptors from the @font-face rule, if any
     add_variation(FontVariation {
         tag: Tag::new(b"wght").to_u32(),
         value: descriptor.weight.value(),
@@ -1203,13 +1207,13 @@ fn compute_variations(
 
     add_variation(FontVariation {
         tag: Tag::new(b"wdth").to_u32(),
-        value: descriptor.stretch.0.to_float(),
+        value: descriptor.width.0.to_float(),
     });
 
     if variation_axes.intersects(VariationAxes::ITAL | VariationAxes::SLNT) {
         let clamped_font_style = font_face_rule
             .as_ref()
-            .and_then(|descriptor| descriptor.font_style.as_ref())
+            .and_then(|font_face_rule| font_face_rule.descriptors.font_style.as_ref())
             .map(|font_style_range| {
                 let computed_font_style_range =
                     font_style_range.compute().expect("never returns None");

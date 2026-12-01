@@ -3,19 +3,16 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::array::from_ref;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::f64::consts::PI;
 use std::mem;
-use std::rc::Rc;
-use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use app_units::Au;
 use embedder_traits::{
-    Cursor, EditingActionEvent, EmbedderMsg, ImeEvent, InputEvent, InputEventId, InputEventOutcome,
-    InputEventResult, KeyboardEvent as EmbedderKeyboardEvent, MouseButton, MouseButtonAction,
-    MouseButtonEvent, MouseLeftViewportEvent, TouchEvent as EmbedderTouchEvent, TouchEventType,
-    TouchId, TouchPointerType, UntrustedNodeAddress, WheelEvent as EmbedderWheelEvent,
+    Cursor, EmbedderMsg, ImeEvent, InputEvent, InputEventId, InputEventOutcome, InputEventResult,
+    KeyboardEvent as EmbedderKeyboardEvent, MouseButton, MouseButtonAction, MouseButtonEvent,
+    MouseLeftViewportEvent, TouchEvent as EmbedderTouchEvent, TouchEventType, TouchId,
+    TouchPointerType, UntrustedNodeAddress, WheelEvent as EmbedderWheelEvent,
 };
 #[cfg(feature = "gamepad")]
 use embedder_traits::{
@@ -23,7 +20,9 @@ use embedder_traits::{
 };
 use euclid::{Point2D, Vector2D};
 use js::context::{JSContext, NoGC};
-use keyboard_types::{Code, Key, KeyState, Modifiers, NamedKey};
+use keyboard_types::{
+    Code, Key, KeyState, KeyboardEvent as KeyboardTypesEvent, Modifiers, NamedKey,
+};
 use layout_api::{HitTestFlags, ScrollContainerQueryFlags, node_id_from_scroll_id};
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
@@ -32,17 +31,14 @@ use script_bindings::codegen::GenericBindings::ElementBinding::ScrollLogicalPosi
 use script_bindings::codegen::GenericBindings::EventBinding::EventMethods;
 use script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElementMethods;
 use script_bindings::codegen::GenericBindings::HTMLLabelElementBinding::HTMLLabelElementMethods;
-use script_bindings::codegen::GenericBindings::KeyboardEventBinding::KeyboardEventMethods;
 use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
 use script_bindings::codegen::GenericBindings::TouchBinding::TouchMethods;
 use script_bindings::codegen::GenericBindings::WindowBinding::{ScrollBehavior, WindowMethods};
 use script_bindings::inheritance::Castable;
-use script_bindings::match_domstring_ascii;
 use script_bindings::num::Finite;
 use script_bindings::root::{Dom, DomRoot, DomSlice};
 use script_bindings::str::DOMString;
 use script_traits::{ConstellationInputEvent, MouseButtons};
-use servo_base::generic_channel::GenericCallback;
 use servo_config::pref;
 use servo_constellation_traits::{KeyboardScroll, ScriptToConstellationMessage};
 use style::Atom;
@@ -55,28 +51,27 @@ use crate::dom::bindings::inheritance::{ElementTypeId, HTMLElementTypeId, NodeTy
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::bindings::trace::NoTrace;
-use crate::dom::clipboardevent::ClipboardEventType;
 use crate::dom::document::FireMouseEventType;
+use crate::dom::document::editing::editing_action_from_keyboard_event;
 use crate::dom::document::focus::FocusableArea;
+use crate::dom::document::interactive_element_command::InteractiveElementCommand;
 use crate::dom::event::{EventBubbles, EventCancelable, EventComposed, EventFlags};
 #[cfg(feature = "gamepad")]
 use crate::dom::gamepad::gamepad::{Gamepad, contains_user_gesture};
 #[cfg(feature = "gamepad")]
 use crate::dom::gamepad::gamepadevent::GamepadEventType;
 use crate::dom::inputevent::HitTestResult;
-use crate::dom::interactive_element_command::InteractiveElementCommand;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::keyboardevent::KeyboardEvent;
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::{self, Node, NodeTraits};
 use crate::dom::pointerevent::{PointerEvent, PointerId};
 use crate::dom::types::{
-    ClipboardEvent, CompositionEvent, DataTransfer, Element, Event, EventTarget, GlobalScope,
-    HTMLAnchorElement, HTMLElement, HTMLLabelElement, MouseEvent, Touch, TouchEvent, TouchList,
-    WheelEvent, Window,
+    CompositionEvent, Element, Event, EventTarget, GlobalScope, HTMLAnchorElement, HTMLElement,
+    HTMLLabelElement, MouseEvent, Touch, TouchEvent, TouchList, WheelEvent, Window,
 };
+use crate::dom::virtualmethods::vtable_for;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement, ScrollingBoxAxis};
-use crate::drag::drag_data_store::{DragDataStore, Kind, Mode};
 use crate::drag::drag_gesture::DragGesture;
 use crate::realms::enter_auto_realm;
 
@@ -385,8 +380,14 @@ impl DocumentEventHandler {
                     self.handle_gamepad_event(gamepad_event);
                     InputEventResult::default()
                 },
-                InputEvent::EditingAction(editing_action_event) => {
-                    self.handle_editing_action(cx, None, editing_action_event)
+                InputEvent::EditingAction(clipboard_action) => {
+                    let document = self.window.Document();
+                    let focused_node = document
+                        .focus_handler()
+                        .focused_area()
+                        .dom_anchor(&document);
+                    let editing_context = document.editing_context(cx.no_gc(), &focused_node);
+                    document.handle_clipboard_action(cx, &editing_context, clipboard_action)
                 },
             };
 
@@ -410,7 +411,7 @@ impl DocumentEventHandler {
             .as_global_scope()
             .task_manager()
             .dom_manipulation_task_source()
-            .queue(task!(notify_webdriver_input_event_completed: move || {
+            .queue_unconditionally(task!(notify_webdriver_input_event_completed: move || {
                 let window = trusted_window.root();
                 window.send_to_embedder(
                     EmbedderMsg::InputEventsHandled(window.webview_id(), input_event_outcomes));
@@ -420,7 +421,16 @@ impl DocumentEventHandler {
     /// When an event should be fired on the element that has focus, this returns the target. If
     /// there is no associated element with the focused area (such as when the viewport is focused),
     /// then the body is returned. If no body is returned then the `Window` is returned.
-    fn target_for_events_following_focus(&self) -> DomRoot<EventTarget> {
+    ///
+    /// From <https://w3c.github.io/uievents/#events-keyboard-event-order>:
+    /// > The event target of a key event is the currently focused element which is
+    /// > processing the keyboard activity. This is often an HTML input element or a textual
+    /// > element which is editable, but MAY be an element defined by the host language to
+    /// > accept keyboard input for non-text purposes, such as the activation of an
+    /// > accelerator key or trigger of some other behavior. If no suitable element is in
+    /// > focus, the event target will be the HTML body element if available, otherwise the
+    /// > root element.
+    pub(crate) fn target_for_events_following_focus(&self) -> DomRoot<EventTarget> {
         let document = self.window.Document();
         match &*document.focus_handler().focused_area() {
             FocusableArea::Node { node, .. } => DomRoot::from_ref(node.upcast()),
@@ -430,6 +440,7 @@ impl DocumentEventHandler {
             FocusableArea::Viewport => document
                 .GetBody()
                 .map(DomRoot::upcast)
+                .or_else(|| document.GetDocumentElement().map(DomRoot::upcast))
                 .unwrap_or_else(|| DomRoot::from_ref(self.window.upcast())),
         }
     }
@@ -590,15 +601,16 @@ impl DocumentEventHandler {
         let released_disconnected =
             self.release_disconnected_pointer_capture(cx, pointer_id, "mouse", true);
 
-        if let Some(hit_test_result) = input_event.hit_test_result.as_ref() {
-            let point_in_viewport = hit_test_result.point_in_viewport.map(Au::from_f32_px);
-            let mut maybe_drag_gesture = self.drag_gesture.borrow_mut();
-            if maybe_drag_gesture.as_mut().is_some_and(|drag_gesture| {
-                !drag_gesture.handle_mouse_move_event(input_event, point_in_viewport)
-            }) {
-                *maybe_drag_gesture = None;
-            }
-        }
+        let hit_test_flags = if self
+            .drag_gesture
+            .borrow()
+            .as_ref()
+            .is_some_and(DragGesture::need_dom_position_from_hit_test)
+        {
+            HitTestFlags::IncludeDomPosition
+        } else {
+            HitTestFlags::empty()
+        };
 
         // Always do full hit test so we can keep `current_hover_target` in sync
         // with the actual element under the pointer. Boundary events for hover
@@ -606,10 +618,19 @@ impl DocumentEventHandler {
         // pointer events are retargeted to the capture element.
         let Some(hit_test_result) = self
             .window
-            .hit_test_from_input_event(HitTestFlags::empty(), input_event)
+            .hit_test_from_input_event(hit_test_flags, input_event)
         else {
             return;
         };
+
+        {
+            let mut maybe_drag_gesture = self.drag_gesture.borrow_mut();
+            if maybe_drag_gesture.as_mut().is_some_and(|drag_gesture| {
+                !drag_gesture.handle_mouse_move_event(cx, input_event, &hit_test_result)
+            }) {
+                *maybe_drag_gesture = None;
+            }
+        }
 
         let old_mouse_move_point = self
             .most_recent_mousemove_point
@@ -834,7 +855,7 @@ impl DocumentEventHandler {
         self.set_cursor(Some(hit_test_result.cursor));
     }
 
-    fn set_active_element(&self, original_target: &Element) {
+    fn set_active_element(&self, no_gc: &NoGC, original_target: &Element) {
         let find_element_for_activation = |element: &Element| {
             let node: &Node = element.upcast();
             if node.is_in_ua_widget() &&
@@ -850,7 +871,7 @@ impl DocumentEventHandler {
                 ))
             {
                 let label = element.downcast::<HTMLLabelElement>().unwrap();
-                if let Some(control) = label.GetControl() {
+                if let Some(control) = label.GetControl(no_gc) {
                     return DomRoot::from_ref(control.upcast::<Element>());
                 }
             }
@@ -941,7 +962,7 @@ impl DocumentEventHandler {
         // early return below.
         if mouse_button_event.button == MouseButton::Primary {
             if mouse_button_event.action == MouseButtonAction::Down {
-                self.set_active_element(&element);
+                self.set_active_element(cx.no_gc(), &element);
             }
             if mouse_button_event.action == MouseButtonAction::Up {
                 self.unset_active_element();
@@ -1025,7 +1046,8 @@ impl DocumentEventHandler {
                 self.mouse_button_state
                     .set(input_event.pressed_mouse_buttons);
 
-                pointer_event.upcast::<Event>().fire(cx, &pointer_target);
+                let pointer_event_result =
+                    pointer_event.upcast::<Event>().fire(cx, &pointer_target);
 
                 // Process pending pointer capture after firing event, but skip if we just
                 // released a disconnected capture to avoid immediately re-capturing.
@@ -1038,6 +1060,19 @@ impl DocumentEventHandler {
                 let result = mouse_event
                     .upcast::<Event>()
                     .dispatch(cx, node.upcast(), false);
+
+                // If neither the `mousedown` nor the `pointerdown` event had `preventDefault()`
+                // called on them, call the default mousdown handler on retargeted node
+                // (`mouse_event.target` is mutated by `dispatch` above).
+                if result &&
+                    pointer_event_result &&
+                    let Some(node) = mouse_event
+                        .upcast::<Event>()
+                        .GetTarget()
+                        .and_then(DomRoot::downcast::<Node>)
+                {
+                    vtable_for(&node).handle_mousedown_event(cx, &mouse_event, &hit_test_result);
+                }
 
                 // Step 8. If result is true and target is a focusable area
                 // that is click focusable, then Run the focusing steps at target.
@@ -1208,7 +1243,7 @@ impl DocumentEventHandler {
     /// <https://www.w3.org/TR/pointerevents4/#maybe-show-context-menu>
     fn maybe_show_context_menu(
         &self,
-        cx: &mut js::context::JSContext,
+        cx: &mut JSContext,
         target: &EventTarget,
         hit_test_result: &HitTestResult,
         input_event: &ConstellationInputEvent,
@@ -1230,22 +1265,22 @@ impl DocumentEventHandler {
             input_event.active_keyboard_modifiers,
             MouseButton::Secondary,
             input_event.pressed_mouse_buttons,
-            None,                     // related_target
-            None,                     // point_in_target
-            PointerId::Mouse as i32,  // pointer_id
-            1,                        // width
-            1,                        // height
-            0.5,                      // pressure
-            0.0,                      // tangential_pressure
-            0,                        // tilt_x
-            0,                        // tilt_y
-            0,                        // twist
-            PI / 2.0,                 // altitude_angle
-            0.0,                      // azimuth_angle
-            DOMString::from("mouse"), // pointer_type
-            true,                     // is_primary
-            vec![],                   // coalesced_events
-            vec![],                   // predicted_events
+            None,                            // related_target
+            None,                            // point_in_target
+            PointerId::Mouse as i32,         // pointer_id
+            1,                               // width
+            1,                               // height
+            0.5,                             // pressure
+            0.0,                             // tangential_pressure
+            0,                               // tilt_x
+            0,                               // tilt_y
+            0,                               // twist
+            PI / 2.0,                        // altitude_angle
+            0.0,                             // azimuth_angle
+            DOMString::from_static("mouse"), // pointer_type
+            true,                            // is_primary
+            vec![],                          // coalesced_events
+            vec![],                          // predicted_events
         );
         menu_event.upcast::<Event>().set_composed(true);
 
@@ -1445,7 +1480,7 @@ impl DocumentEventHandler {
                 self.active_touch_points
                     .safe_borrow_mut(cx.no_gc())
                     .push(Dom::from_ref(&*pointer_touch));
-                self.set_active_element(&element);
+                self.set_active_element(cx.no_gc(), &element);
                 (current_target, pointer_touch)
             },
             _ => {
@@ -1583,30 +1618,23 @@ impl DocumentEventHandler {
         );
 
         let event = keyevent.upcast::<Event>();
-
         event.set_composed(true);
-
         event.fire(cx, target);
 
+        // From https://w3c.github.io/uievents/#keys-cancelable-keys:
+        // > Canceling the default action of a keydown event MUST NOT affect its
+        // > respective keyup event, but it MUST prevent the respective beforeinput and
+        // > input (and keypress if supported) events from being generated.
         let mut flags = event.flags();
-        if flags.contains(EventFlags::Canceled) {
+        if keyboard_event.event.state != KeyState::Down || flags.contains(EventFlags::Canceled) {
             return flags.into();
         }
 
-        // https://w3c.github.io/uievents/#keys-cancelable-keys
-        // it MUST prevent the respective beforeinput and input
-        // (and keypress if supported) events from being generated
-        // TODO: keypress should be deprecated and superceded by beforeinput
-
-        let is_character_value_key = matches!(
-            keyboard_event.event.key,
-            Key::Character(_) | Key::Named(NamedKey::Enter)
-        );
-        if keyboard_event.event.state == KeyState::Down &&
-            is_character_value_key &&
-            !keyboard_event.event.is_composing
-        {
-            // https://w3c.github.io/uievents/#keypress-event-order
+        // From <https://w3c.github.io/uievents/#keypress-event-order>:
+        // > The keypress event type MUST be dispatched after the keydown event and before
+        // > the keyup event associated with the same key.
+        let fires_keypress_event = keyboard_event_fires_keypress_event(&keyboard_event);
+        if fires_keypress_event {
             let keypress_event = KeyboardEvent::new_with_platform_keyboard_event(
                 cx,
                 &self.window,
@@ -1616,10 +1644,16 @@ impl DocumentEventHandler {
             keypress_event.upcast::<Event>().set_composed(true);
             let event = keypress_event.upcast::<Event>();
             event.fire(cx, target);
-            flags = event.flags();
+            flags |= event.flags();
         }
 
-        flags.into()
+        // If the event was canceled or consumed during event propagation do not run the
+        // default keydown event handler.
+        if flags.intersects(EventFlags::Handled | EventFlags::Canceled) {
+            return flags.into();
+        }
+
+        self.run_default_keydown_handler(cx, target, &keyboard_event, flags.into())
     }
 
     fn handle_ime_event(&self, cx: &mut JSContext, event: ImeEvent) -> InputEventResult {
@@ -1953,214 +1987,6 @@ impl DocumentEventHandler {
         }
     }
 
-    /// <https://www.w3.org/TR/clipboard-apis/#clipboard-actions>
-    pub(crate) fn handle_editing_action(
-        &self,
-        cx: &mut JSContext,
-        element: Option<DomRoot<Element>>,
-        action: EditingActionEvent,
-    ) -> InputEventResult {
-        let clipboard_event_type = match action {
-            EditingActionEvent::Copy => ClipboardEventType::Copy,
-            EditingActionEvent::Cut => ClipboardEventType::Cut,
-            EditingActionEvent::Paste => ClipboardEventType::Paste,
-        };
-
-        // The script_triggered flag is set if the action runs because of a script, e.g. document.execCommand()
-        let script_triggered = false;
-
-        // The script_may_access_clipboard flag is set
-        // if action is paste and the script thread is allowed to read from clipboard or
-        // if action is copy or cut and the script thread is allowed to modify the clipboard
-        let script_may_access_clipboard = false;
-
-        // Step 1 If the script-triggered flag is set and the script-may-access-clipboard flag is unset
-        if script_triggered && !script_may_access_clipboard {
-            return InputEventResult::empty();
-        }
-
-        // Step 2 Fire a clipboard event
-        let clipboard_event = self.fire_clipboard_event(cx, element.clone(), clipboard_event_type);
-
-        // Step 3 If a script doesn't call preventDefault()
-        // the event will be handled inside target's VirtualMethods::handle_event
-        let event = clipboard_event.upcast::<Event>();
-        if !event.IsTrusted() {
-            return event.flags().into();
-        }
-
-        // Step 4 If the event was canceled, then
-        if event.DefaultPrevented() {
-            let event_type = event.Type();
-            match_domstring_ascii!(event_type,
-
-                "copy" => {
-                    // Step 4.1 Call the write content to the clipboard algorithm,
-                    // passing on the DataTransferItemList items, a clear-was-called flag and a types-to-clear list.
-                    if let Some(clipboard_data) = clipboard_event.get_clipboard_data() {
-                        let drag_data_store =
-                            clipboard_data.data_store().expect("This shouldn't fail");
-                        self.write_content_to_the_clipboard(&drag_data_store);
-                    }
-                },
-                "cut" => {
-                    // Step 4.1 Call the write content to the clipboard algorithm,
-                    // passing on the DataTransferItemList items, a clear-was-called flag and a types-to-clear list.
-                    if let Some(clipboard_data) = clipboard_event.get_clipboard_data() {
-                        let drag_data_store =
-                            clipboard_data.data_store().expect("This shouldn't fail");
-                        self.write_content_to_the_clipboard(&drag_data_store);
-                    }
-
-                    // Step 4.2 Fire a clipboard event named clipboardchange
-                    self.fire_clipboard_event(cx, element, ClipboardEventType::Change);
-                },
-                // Step 4.1 Return false.
-                // Note: This function deviates from the specification a bit by returning
-                // the `InputEventResult` below.
-                "paste" => (),
-                _ => (),
-            )
-        }
-
-        // Step 5: Return true from the action.
-        // In this case we are returning the `InputEventResult` instead of true or false.
-        event.flags().into()
-    }
-
-    /// <https://www.w3.org/TR/clipboard-apis/#fire-a-clipboard-event>
-    pub(crate) fn fire_clipboard_event(
-        &self,
-        cx: &mut JSContext,
-        target: Option<DomRoot<Element>>,
-        clipboard_event_type: ClipboardEventType,
-    ) -> DomRoot<ClipboardEvent> {
-        let clipboard_event = ClipboardEvent::new(
-            cx,
-            &self.window,
-            None,
-            clipboard_event_type.as_str().into(),
-            EventBubbles::Bubbles,
-            EventCancelable::Cancelable,
-            None,
-        );
-
-        // Step 1 Let clear_was_called be false
-        // Step 2 Let types_to_clear an empty list
-        let mut drag_data_store = DragDataStore::new();
-
-        // Step 4 let clipboard-entry be the sequence number of clipboard content, null if the OS doesn't support it.
-
-        // Step 5 let trusted be true if the event is generated by the user agent, false otherwise
-        let trusted = true;
-
-        // Step 6 if the context is editable:
-        let target = target
-            .map(DomRoot::upcast)
-            .unwrap_or_else(|| self.target_for_events_following_focus());
-
-        // Step 6.2 else TODO require Selection see https://github.com/w3c/clipboard-apis/issues/70
-        // Step 7
-        match clipboard_event_type {
-            ClipboardEventType::Copy | ClipboardEventType::Cut => {
-                // Step 7.2.1
-                drag_data_store.set_mode(Mode::ReadWrite);
-            },
-            ClipboardEventType::Paste => {
-                let (callback, receiver) =
-                    GenericCallback::new_blocking().expect("Could not create callback");
-                self.window.send_to_embedder(EmbedderMsg::GetClipboardText(
-                    self.window.webview_id(),
-                    callback,
-                ));
-                let text_contents = receiver
-                    .recv()
-                    .map(Result::unwrap_or_default)
-                    .unwrap_or_default();
-
-                // Step 7.1.1
-                drag_data_store.set_mode(Mode::ReadOnly);
-                // Step 7.1.2 If trusted or the implementation gives script-generated events access to the clipboard
-                if trusted {
-                    // Step 7.1.2.1 For each clipboard-part on the OS clipboard:
-
-                    // Step 7.1.2.1.1 If clipboard-part contains plain text, then
-                    let data = DOMString::from(text_contents);
-                    let type_ = DOMString::from("text/plain");
-                    let _ = drag_data_store.add(Kind::Text { data, type_ });
-
-                    // Step 7.1.2.1.2 TODO If clipboard-part represents file references, then for each file reference
-                    // Step 7.1.2.1.3 TODO If clipboard-part contains HTML- or XHTML-formatted text then
-
-                    // Step 7.1.3 Update clipboard-event-data’s files to match clipboard-event-data’s items
-                    // Step 7.1.4 Update clipboard-event-data’s types to match clipboard-event-data’s items
-                }
-            },
-            ClipboardEventType::Change => (),
-        }
-
-        // Step 3
-        let clipboard_event_data = DataTransfer::new(
-            cx,
-            &self.window,
-            Rc::new(RefCell::new(Some(drag_data_store))),
-        );
-
-        // Step 8
-        clipboard_event.set_clipboard_data(Some(&clipboard_event_data));
-
-        // Step 9
-        let event = clipboard_event.upcast::<Event>();
-        event.set_trusted(trusted);
-
-        // Step 10 Set event’s composed to true.
-        event.set_composed(true);
-
-        // Step 11
-        event.dispatch(cx, &target, false);
-
-        DomRoot::from(clipboard_event)
-    }
-
-    /// <https://www.w3.org/TR/clipboard-apis/#write-content-to-the-clipboard>
-    fn write_content_to_the_clipboard(&self, drag_data_store: &DragDataStore) {
-        // Step 1
-        if drag_data_store.list_len() > 0 {
-            // Step 1.1 Clear the clipboard.
-            self.window
-                .send_to_embedder(EmbedderMsg::ClearClipboard(self.window.webview_id()));
-            // Step 1.2
-            for item in drag_data_store.iter_item_list() {
-                match item {
-                    Kind::Text { data, .. } => {
-                        // Step 1.2.1.1 Ensure encoding is correct per OS and locale conventions
-                        // Step 1.2.1.2 Normalize line endings according to platform conventions
-                        // Step 1.2.1.3
-                        self.window.send_to_embedder(EmbedderMsg::SetClipboardText(
-                            self.window.webview_id(),
-                            data.to_string(),
-                        ));
-                    },
-                    Kind::File { .. } => {
-                        // Step 1.2.2 If data is of a type listed in the mandatory data types list, then
-                        // Step 1.2.2.1 Place part on clipboard with the appropriate OS clipboard format description
-                        // Step 1.2.3 Else this is left to the implementation
-                    },
-                }
-            }
-        } else {
-            // Step 2.1
-            if drag_data_store.clear_was_called {
-                // Step 2.1.1 If types-to-clear list is empty, clear the clipboard
-                self.window
-                    .send_to_embedder(EmbedderMsg::ClearClipboard(self.window.webview_id()));
-                // Step 2.1.2 Else remove the types in the list from the clipboard
-                // As of now this can't be done with Arboard, and it's possible that will be removed from the spec
-            }
-        }
-    }
-
-    /// Handle a scroll event triggered by user interactions from the embedder.
     /// <https://drafts.csswg.org/cssom-view/#scrolling-events>
     #[expect(unsafe_code)]
     pub(crate) fn handle_embedder_scroll_event(&self, scrolled_node: ExternalScrollId) {
@@ -2197,10 +2023,10 @@ impl DocumentEventHandler {
         cx: &mut JSContext,
         node: &Node,
         event: &KeyboardEvent,
-    ) -> bool {
+    ) {
         if event.key() != Key::Named(NamedKey::Enter) && event.original_code() != Some(Code::Space)
         {
-            return false;
+            return;
         }
 
         // Check whether this node is a state-changing element. Note that the specification doesn't
@@ -2211,33 +2037,39 @@ impl DocumentEventHandler {
             .and_then(Element::as_maybe_activatable)
             .is_none()
         {
-            return false;
+            return;
         }
 
         node.fire_synthetic_pointer_event_not_trusted(cx, atom!("click"));
-        true
+        event.upcast::<Event>().mark_as_handled();
     }
 
-    pub(crate) fn run_default_keyboard_event_handler(
+    pub(crate) fn run_default_keydown_handler(
         &self,
-        cx: &mut js::context::JSContext,
-        node: &Node,
-        event: &KeyboardEvent,
-    ) {
-        if event.upcast::<Event>().type_() != atom!("keydown") {
-            return;
-        }
+        cx: &mut JSContext,
+        event_target: &EventTarget,
+        event: &EmbedderKeyboardEvent,
+        input_event_result: InputEventResult,
+    ) -> InputEventResult {
+        let document = self.window.Document();
+        let node = event_target
+            .downcast::<Node>()
+            .unwrap_or_else(|| document.upcast());
 
-        if self.maybe_dispatch_simulated_click(cx, node, event) {
-            return;
+        let event = &event.event;
+        if let Some(editing_action) = editing_action_from_keyboard_event(event) {
+            let editing_host = document.editing_context(cx.no_gc(), node);
+            if editing_host.perform_editing_action(cx, editing_action) {
+                return input_event_result | InputEventResult::Consumed;
+            }
         }
 
         if self.maybe_handle_accesskey(cx, event) {
-            return;
+            return input_event_result | InputEventResult::Consumed;
         }
 
         let mut is_space = false;
-        let scroll = match event.key() {
+        let scroll = match &event.key {
             Key::Named(NamedKey::ArrowDown) => KeyboardScroll::Down,
             Key::Named(NamedKey::ArrowLeft) => KeyboardScroll::Left,
             Key::Named(NamedKey::ArrowRight) => KeyboardScroll::Right,
@@ -2246,9 +2078,9 @@ impl DocumentEventHandler {
             Key::Named(NamedKey::Home) => KeyboardScroll::Home,
             Key::Named(NamedKey::PageDown) => KeyboardScroll::PageDown,
             Key::Named(NamedKey::PageUp) => KeyboardScroll::PageUp,
-            Key::Character(string) if &string == " " => {
+            Key::Character(string) if string == " " => {
                 is_space = true;
-                if event.modifiers().contains(Modifiers::SHIFT) {
+                if event.modifiers.contains(Modifiers::SHIFT) {
                     KeyboardScroll::PageUp
                 } else {
                     KeyboardScroll::PageDown
@@ -2264,16 +2096,17 @@ impl DocumentEventHandler {
                     .Document()
                     .focus_handler()
                     .sequential_focus_navigation_via_keyboard_event(cx, event);
-                return;
+                return input_event_result | InputEventResult::Consumed;
             },
-            _ => return,
+            _ => return input_event_result,
         };
 
-        if !event.modifiers().is_empty() && !is_space {
-            return;
+        if !event.modifiers.is_empty() && !is_space {
+            return input_event_result;
         }
 
         self.do_keyboard_scroll(cx, scroll);
+        input_event_result | InputEventResult::Consumed
     }
 
     pub(crate) fn do_keyboard_scroll(&self, cx: &mut JSContext, scroll: KeyboardScroll) {
@@ -2411,10 +2244,10 @@ impl DocumentEventHandler {
     /// Fire pointerenter events hierarchically from topmost ancestor to target element.
     /// Fire pointerleave events hierarchically from target element to topmost ancestor.
     /// Used for touch devices that don't support hover.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn fire_pointer_event_for_touch(
         &self,
-        cx: &mut js::context::JSContext,
+        cx: &mut JSContext,
         target_element: &Element,
         touch: &Touch,
         pointer_id: i32,
@@ -2472,28 +2305,20 @@ impl DocumentEventHandler {
             .or_insert(Dom::from_ref(element));
     }
 
-    fn maybe_handle_accesskey(
-        &self,
-        cx: &mut js::context::JSContext,
-        event: &KeyboardEvent,
-    ) -> bool {
+    fn maybe_handle_accesskey(&self, cx: &mut JSContext, event: &KeyboardTypesEvent) -> bool {
         #[cfg(target_os = "macos")]
         let access_key_modifiers = Modifiers::CONTROL | Modifiers::ALT;
         #[cfg(not(target_os = "macos"))]
         let access_key_modifiers = Modifiers::SHIFT | Modifiers::ALT;
 
-        if event.modifiers() != access_key_modifiers {
+        if event.modifiers != access_key_modifiers {
             return false;
         }
-
-        let Ok(code) = Code::from_str(&event.Code().str()) else {
-            return false;
-        };
 
         let Some(html_element) = self
             .access_key_handlers
             .borrow()
-            .get(&code.into())
+            .get(&event.code.into())
             .map(|html_element| html_element.as_rooted())
         else {
             return false;
@@ -3025,6 +2850,23 @@ impl DocumentEventHandler {
     pub(crate) fn install_drag_gesture(&self, drag_gesture: DragGesture) {
         *self.drag_gesture.borrow_mut() = Some(drag_gesture);
     }
+}
+
+/// Whether a given [`EmbedderKeyboardEvent`] should trigger a `keypress` event.
+///
+/// From <https://w3c.github.io/uievents/#keypress>:
+/// > If supported by a user agent, this event MUST be dispatched when a key is pressed
+/// > down, if and only if that key normally produces a character value. The keypress event
+/// > type is device dependent and relies on the capabilities of the input devices and how
+/// > they are mapped in the operating system.
+fn keyboard_event_fires_keypress_event(keyboard_event: &EmbedderKeyboardEvent) -> bool {
+    let is_character_value_key = matches!(
+        keyboard_event.event.key,
+        Key::Character(_) | Key::Named(NamedKey::Enter)
+    );
+    keyboard_event.event.state == KeyState::Down &&
+        is_character_value_key &&
+        !keyboard_event.event.is_composing
 }
 
 pub(crate) fn character_to_code(character: char) -> Option<Code> {

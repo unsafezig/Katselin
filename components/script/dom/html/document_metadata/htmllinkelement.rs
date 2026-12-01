@@ -7,6 +7,7 @@ use std::cell::Cell;
 use std::default::Default;
 use std::str::FromStr;
 
+use bytes::{Bytes, BytesMut};
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
@@ -57,6 +58,7 @@ use crate::dom::html::document_metadata::processingoptions::{
     LinkFetchContext, LinkFetchContextType, LinkProcessingOptions,
 };
 use crate::dom::html::htmlelement::HTMLElement;
+use crate::dom::html::links::relations::LinkRelations;
 use crate::dom::medialist::MediaList;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{BindContext, Node, NodeTraits, UnbindContext};
@@ -66,7 +68,6 @@ use crate::dom::types::{EventTarget, GlobalScope};
 use crate::fetch::network_listener::{
     FetchResponseListener, ResourceTimingListener, submit_timing,
 };
-use crate::links::LinkRelations;
 use crate::modules::script_module::{ScriptFetchOptions, fetch_a_modulepreload_module};
 use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
@@ -100,17 +101,18 @@ pub(crate) struct HTMLLinkElement {
 
     /// <https://html.spec.whatwg.org/multipage/#a-style-sheet-that-is-blocking-scripts>
     parser_inserted: Cell<bool>,
-    /// The number of loads that this link element has triggered (could be more
-    /// than one because of imports) and have not yet finished.
-    pending_loads: Cell<u32>,
     /// Whether any of the loads have failed.
     any_failed_load: Cell<bool>,
-    /// A monotonically increasing counter that keeps track of which stylesheet to apply.
-    request_generation_id: Cell<RequestGenerationId>,
     /// <https://html.spec.whatwg.org/multipage/#explicitly-enabled>
     is_explicitly_enabled: Cell<bool>,
     /// Whether the previous type matched with the destination
     previous_type_matched: Cell<bool>,
+    /// The number of loads that this link element has triggered (could be more
+    /// than one because of imports) and have not yet finished.
+    pending_loads: Cell<u32>,
+    /// A monotonically increasing counter that keeps track of which stylesheet to apply.
+    request_generation_id: Cell<RequestGenerationId>,
+
     /// Whether the previous media environment matched with the media query
     previous_media_environment_matched: Cell<bool>,
     /// Line number this element was created on
@@ -185,7 +187,7 @@ impl HTMLLinkElement {
     // FIXME(emilio): These methods are duplicated with
     // HTMLStyleElement::set_stylesheet.
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-    pub(crate) fn set_stylesheet(&self, new_stylesheet: Arc<Stylesheet>) {
+    pub(crate) fn set_stylesheet(&self, no_gc: &NoGC, new_stylesheet: Arc<Stylesheet>) {
         let owner = self.stylesheet_list_owner();
         if let Some(old_stylesheet) = self.stylesheet.borrow_mut().replace(new_stylesheet.clone()) {
             owner.remove_stylesheet(
@@ -193,7 +195,7 @@ impl HTMLLinkElement {
                 &old_stylesheet,
             );
         }
-        owner.add_owned_stylesheet(self.upcast(), new_stylesheet);
+        owner.add_owned_stylesheet(no_gc, self.upcast(), new_stylesheet);
     }
 
     pub(crate) fn get_stylesheet(&self) -> Option<Arc<Stylesheet>> {
@@ -210,7 +212,7 @@ impl HTMLLinkElement {
                     cx,
                     &self.owner_window(),
                     Some(self.upcast::<Element>()),
-                    "text/css".into(),
+                    DOMString::from_static("text/css"),
                     Some(self.Href().into()),
                     None, // todo handle title
                     sheet,
@@ -221,17 +223,16 @@ impl HTMLLinkElement {
     }
 
     pub(crate) fn is_alternate(&self) -> bool {
-        self.relations.get().contains(LinkRelations::ALTERNATE)
-            && !self
+        self.relations.get().contains(LinkRelations::ALTERNATE) &&
+            !self
                 .upcast::<Element>()
                 .get_string_attribute(&local_name!("title"))
                 .is_empty()
     }
 
     pub(crate) fn is_effectively_disabled(&self) -> bool {
-        (self.is_alternate() && !self.is_explicitly_enabled.get())
-            || self
-                .upcast::<Element>()
+        (self.is_alternate() && !self.is_explicitly_enabled.get()) ||
+            self.upcast::<Element>()
                 .has_attribute(&local_name!("disabled"))
     }
 
@@ -285,9 +286,9 @@ impl VirtualMethods for HTMLLinkElement {
 
         // For stylesheets, we should only refetch when the actual attribute value
         // has been changed.
-        if self.relations.get().contains(LinkRelations::STYLESHEET)
-            && let AttributeMutation::Set(Some(previous_value), _) = mutation
-            && **previous_value == **attr.value()
+        if self.relations.get().contains(LinkRelations::STYLESHEET) &&
+            let AttributeMutation::Set(Some(previous_value)) = mutation &&
+            **previous_value == **attr.value()
         {
             return;
         }
@@ -382,8 +383,8 @@ impl VirtualMethods for HTMLLinkElement {
                 // https://html.spec.whatwg.org/multipage/#link-type-preload
                 // When the as attribute of the link element of an external resource link
                 // that is already browsing-context connected is changed.
-                if self.relations.get().contains(LinkRelations::PRELOAD)
-                    && let AttributeMutation::Set(Some(_), _) = mutation
+                if self.relations.get().contains(LinkRelations::PRELOAD) &&
+                    let AttributeMutation::Set(Some(_)) = mutation
                 {
                     self.handle_preload_url();
                 }
@@ -405,8 +406,8 @@ impl VirtualMethods for HTMLLinkElement {
                 // is already browsing-context connected, but was previously not obtained due to
                 // the type attribute specifying an unsupported type for the request destination,
                 // is set, removed, or changed.
-                if self.relations.get().contains(LinkRelations::PRELOAD)
-                    && !self.previous_type_matched.get()
+                if self.relations.get().contains(LinkRelations::PRELOAD) &&
+                    !self.previous_type_matched.get()
                 {
                     self.handle_preload_url();
                 }
@@ -416,24 +417,24 @@ impl VirtualMethods for HTMLLinkElement {
                 // When the media attribute of the link element of an external resource link that
                 // is already browsing-context connected, but was previously not obtained due to
                 // the media attribute not matching the environment, is changed or removed.
-                if self.relations.get().contains(LinkRelations::PRELOAD)
-                    && !self.previous_media_environment_matched.get()
+                if self.relations.get().contains(LinkRelations::PRELOAD) &&
+                    !self.previous_media_environment_matched.get()
                 {
                     match mutation {
-                        AttributeMutation::Removed | AttributeMutation::Set(Some(_), _) => {
+                        AttributeMutation::Removed | AttributeMutation::Set(Some(_)) => {
                             self.handle_preload_url()
                         },
                         _ => {},
                     };
-                } else if self.relations.get().contains(LinkRelations::STYLESHEET)
-                    && let Some(ref stylesheet) = *self.stylesheet.borrow_mut()
+                } else if self.relations.get().contains(LinkRelations::STYLESHEET) &&
+                    let Some(ref stylesheet) = *self.stylesheet.borrow_mut()
                 {
                     let document = self.owner_document();
                     let shared_lock = document.style_shared_author_lock().clone();
                     let mut guard = shared_lock.write();
                     let media = stylesheet.media.write_with(&mut guard);
                     match mutation {
-                        AttributeMutation::Set(..) => {
+                        AttributeMutation::Set(_) => {
                             *media = MediaList::parse_media_list(&attr.value(), document.window())
                         },
                         AttributeMutation::Removed => *media = StyleMediaList::empty(),
@@ -675,7 +676,7 @@ impl HTMLLinkElement {
             link: Some(Trusted::new(self)),
             global: Trusted::new(&document.global()),
             type_: LinkFetchContextType::Prefetch,
-            response_body: vec![],
+            response_body: BytesMut::new(),
         };
 
         document.fetch_background(request, fetch_context);
@@ -750,8 +751,8 @@ impl HTMLLinkElement {
         if is_removal {
             self.is_explicitly_enabled.set(true);
         }
-        if let Some(stylesheet) = self.get_stylesheet()
-            && stylesheet.set_disabled(!is_removal)
+        if let Some(stylesheet) = self.get_stylesheet() &&
+            stylesheet.set_disabled(!is_removal)
         {
             self.stylesheet_list_owner().invalidate_stylesheets(no_gc);
         }
@@ -789,8 +790,8 @@ impl HTMLLinkElement {
             }) => {
                 self.process_favicon_response(image);
             },
-            ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(_, id))
-            | ImageCacheResult::Pending(id) => {
+            ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(_, id)) |
+            ImageCacheResult::Pending(id) => {
                 let sender = self.register_image_cache_callback(id);
                 window.image_cache().add_listener(ImageLoadListener::new(
                     sender,
@@ -991,9 +992,9 @@ impl HTMLLinkElement {
         let document = self.owner_document();
         let global = document.global();
 
-        // A module preload destination is "json", "style", or a script-like destination.
+        // A module preload destination is "json", "style", "text" or a script-like destination.
         let is_a_modulepreload_destination = match destination {
-            Destination::Json | Destination::Style => true,
+            Destination::Json | Destination::Style | Destination::Text => true,
             // https://fetch.spec.whatwg.org/#ref-for-request-destination-script-like
             // While "xslt" can cause script execution, it is not relevant here.
             Destination::Xslt => false,
@@ -1109,15 +1110,17 @@ impl StylesheetOwner for HTMLLinkElement {
         //
         // https://html.spec.whatwg.org/multipage/#link-type-stylesheet:implicitly-potentially-render-blocking
         // > A link element of this type is implicitly potentially render-blocking if the element was created by its node document's parser.
-        self.parser_inserted()
-            || self
-                .blocking
+        self.parser_inserted() ||
+            self.blocking
                 .get()
-                .is_some_and(|list| list.Contains("render".into()))
+                .is_some_and(|list| list.Contains(DOMString::from_static("render")))
     }
 
     fn referrer_policy(&self, cx: &mut js::context::JSContext) -> ReferrerPolicy {
-        if self.RelList(cx).Contains("noreferrer".into()) {
+        if self
+            .RelList(cx)
+            .Contains(DOMString::from_static("noreferrer"))
+        {
             return ReferrerPolicy::NoReferrer;
         }
 
@@ -1315,11 +1318,11 @@ impl FetchResponseListener for FaviconFetchContext {
         &mut self,
         _: &mut js::context::JSContext,
         request_id: RequestId,
-        chunk: Vec<u8>,
+        chunk: Bytes,
     ) {
         self.image_cache.notify_pending_response(
             self.id,
-            FetchResponseMsg::ProcessResponseChunk(request_id, chunk.into()),
+            FetchResponseMsg::ProcessResponseChunk(request_id, chunk),
         );
     }
 

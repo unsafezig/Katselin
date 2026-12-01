@@ -2,12 +2,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+#![cfg_attr(crown, allow(crown::jscontext_first_arg))]
+
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crossbeam_channel::Sender;
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use script_bindings::cell::DomRefCell;
@@ -22,7 +22,6 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::worklet::WorkletExecutor;
 use crate::dom::workletglobalscope::{WorkletGlobalScope, WorkletGlobalScopeInit};
-use crate::microtask::MicrotaskQueue;
 
 // check-tidy: no specs after this line
 
@@ -44,7 +43,6 @@ impl TestWorkletGlobalScope {
         init: &WorkletGlobalScopeInit,
         cx: &mut JSContext,
         closing: Arc<AtomicBool>,
-        microtask_queue: Rc<MicrotaskQueue>,
     ) -> DomRoot<TestWorkletGlobalScope> {
         debug!(
             "Creating test worklet global scope for pipeline {}.",
@@ -59,21 +57,15 @@ impl TestWorkletGlobalScope {
                 executor,
                 init,
                 closing,
-                microtask_queue,
             ),
             lookup_table: Default::default(),
         });
         TestWorkletGlobalScopeBinding::Wrap::<crate::DomTypeHolder>(cx, &global.origin(), global)
     }
 
-    pub(crate) fn perform_a_worklet_task(&self, task: TestWorkletTask) {
-        match task {
-            TestWorkletTask::Lookup(key, sender) => {
-                debug!("Looking up key {}.", key);
-                let result = self.lookup_table.borrow().get(&key).cloned();
-                let _ = sender.send(result);
-            },
-        }
+    /// Get the value associated with the given key.
+    pub fn lookup_value(&self, key: &str) -> Option<String> {
+        self.lookup_table.borrow().get(key).cloned()
     }
 }
 
@@ -84,11 +76,6 @@ impl TestWorkletGlobalScopeMethods<crate::DomTypeHolder> for TestWorkletGlobalSc
             .borrow_mut()
             .insert(String::from(key), String::from(value));
     }
-}
-
-/// Tasks which can be performed by test worklets.
-pub(crate) enum TestWorkletTask {
-    Lookup(String, Sender<Option<String>>),
 }
 
 impl HasOrigin for TestWorkletGlobalScope {

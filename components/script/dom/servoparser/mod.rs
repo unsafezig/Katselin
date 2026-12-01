@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+#![cfg_attr(crown, allow(crown::jscontext_first_arg))]
+
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::mem;
@@ -9,6 +11,7 @@ use std::rc::Rc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose;
+use bytes::Bytes;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use devtools_traits::ScriptToDevtoolsControlMsg;
 use dom_struct::dom_struct;
@@ -24,7 +27,6 @@ use markup5ever::TokenizerResult;
 use mime::{self, Mime};
 use net_traits::mime_classifier::{ApacheBugFlag, MediaType, MimeClassifier, NoSniffFlag};
 use net_traits::policy_container::PolicyContainer;
-use net_traits::request::RequestId;
 use net_traits::{
     FetchMetadata, LoadContext, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming,
 };
@@ -33,13 +35,13 @@ use profile_traits::time::{
 };
 use profile_traits::time_profile;
 use script_bindings::cell::DomRefCell;
-use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::script_runtime::temp_cx;
 use script_traits::DocumentActivity;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_config::pref;
-use servo_constellation_traits::{LoadOrigin, TargetSnapshotParams};
-use servo_url::{MutableOrigin, ServoUrl};
+use servo_constellation_traits::TargetSnapshotParams;
+use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use style::context::QuirksMode as ServoQuirksMode;
 use tendril::stream::LossyDecoder;
 use tendril::{ByteTendril, TendrilSink};
@@ -63,11 +65,12 @@ use crate::dom::bindings::settings_stack::is_execution_stack_empty;
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::characterdata::CharacterData;
 use crate::dom::comment::Comment;
-use crate::dom::csp::{Violation, parse_csp_list_from_metadata};
+use crate::dom::csp::parse_csp_list_from_metadata;
 use crate::dom::customelementregistry::{CustomElementReactionStack, CustomElementRegistry};
-use crate::dom::document::{Document, DocumentSource, HasBrowsingContext, IsHTMLDocument};
+use crate::dom::document::{Document, HasBrowsingContext, IsHTMLDocument};
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::documenttype::DocumentType;
+use crate::dom::domstringlist::DOMStringList;
 use crate::dom::element::create::create_element;
 use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
 use crate::dom::globalscope::GlobalScope;
@@ -92,10 +95,9 @@ use crate::dom::text::Text;
 use crate::dom::types::{HTMLElement, HTMLMediaElement, HTMLOptionElement};
 use crate::event_loop::document_loader::{DocumentLoader, LoadType};
 use crate::event_loop::script_thread::ScriptThread;
-use crate::fetch::network_listener::FetchResponseListener;
 use crate::navigation::determine_the_origin;
 use crate::realms::enter_auto_realm;
-use crate::script_runtime::IntroductionType;
+use crate::runtime::script_runtime::IntroductionType;
 
 mod async_html;
 pub(crate) mod encoding;
@@ -256,7 +258,6 @@ impl ServoParser {
             None,
             None,
             DocumentActivity::Inactive,
-            DocumentSource::FromParser,
             loader,
             None,
             None,
@@ -476,7 +477,7 @@ impl ServoParser {
         self.parse_sync(cx);
     }
 
-    // https://html.spec.whatwg.org/multipage/#abort-a-parser
+    /// <https://html.spec.whatwg.org/multipage/#abort-a-parser>
     pub(crate) fn abort(&self, cx: &mut JSContext) {
         assert!(!self.aborted.get());
         self.aborted.set(true);
@@ -487,7 +488,7 @@ impl ServoParser {
 
         // Step 2.
         self.document
-            .set_ready_state(cx, DocumentReadyState::Interactive);
+            .update_the_current_document_readiness(cx, DocumentReadyState::Interactive);
 
         // Step 3.
         self.tokenizer.end(cx);
@@ -495,7 +496,7 @@ impl ServoParser {
 
         // Step 4.
         self.document
-            .set_ready_state(cx, DocumentReadyState::Complete);
+            .update_the_current_document_readiness(cx, DocumentReadyState::Complete);
     }
 
     pub(crate) fn get_current_line(&self) -> u32 {
@@ -552,7 +553,8 @@ impl ServoParser {
         encoding_hint_from_content_type: Option<&'static Encoding>,
         encoding_of_container_document: Option<&'static Encoding>,
     ) -> DomRoot<Self> {
-        reflect_dom_object_with_cx(
+        reflect_dom_object(
+            cx,
             Box::new(ServoParser::new_inherited(
                 document,
                 tokenizer,
@@ -561,7 +563,6 @@ impl ServoParser {
                 encoding_of_container_document,
             )),
             document.window(),
-            cx,
         )
     }
 
@@ -584,12 +585,12 @@ impl ServoParser {
         self.network_input.push_back(chunk);
     }
 
-    fn push_bytes_input_chunk(&self, chunk: Vec<u8>) {
+    fn push_bytes_input_chunk(&self, chunk: &[u8]) {
         // For byte input, we convert it to text using the network decoder.
         if let Some(decoded_chunk) = self
             .network_decoder
             .borrow_mut()
-            .push(&chunk, &self.document)
+            .push(chunk, &self.document)
         {
             self.push_tendril_input_chunk(decoded_chunk);
         }
@@ -601,7 +602,7 @@ impl ServoParser {
             // to overwrite the network input, this prefetching may
             // have been wasted, but in most cases it won't.
             let mut prefetch_decoder = self.prefetch_decoder.borrow_mut();
-            prefetch_decoder.process(ByteTendril::from(&*chunk));
+            prefetch_decoder.process(ByteTendril::from(chunk));
 
             self.prefetch_input
                 .push_back(mem::take(&mut prefetch_decoder.inner_sink_mut().output));
@@ -684,11 +685,11 @@ impl ServoParser {
         }
     }
 
-    fn parse_bytes_chunk(&self, cx: &mut JSContext, input: Vec<u8>) {
+    fn parse_bytes_chunk(&self, cx: &mut JSContext, input: &[u8]) {
         let mut realm = enter_auto_realm(cx, &*self.document);
         let cx = &mut realm.current_realm();
         self.document.set_current_parser(Some(self));
-        self.push_bytes_input_chunk(input);
+        self.push_bytes_input_chunk(input.as_ref());
         if !self.suspended.get() {
             self.parse_sync(cx);
         }
@@ -765,7 +766,7 @@ impl ServoParser {
         self.tokenizer.end(cx);
         // Step 3. Update the current document readiness to "interactive".
         self.document
-            .set_ready_state(cx, DocumentReadyState::Interactive);
+            .update_the_current_document_readiness(cx, DocumentReadyState::Interactive);
         // Step 4. Pop all the nodes off the stack of open elements.
         self.document.set_current_parser(None);
         // Step 5. While the list of scripts that will execute when the document has finished parsing is not empty:
@@ -911,6 +912,8 @@ struct NavigationParams {
     resource_header: Vec<u8>,
     /// <https://html.spec.whatwg.org/multipage/#navigation-params-about-base-url>
     about_base_url: Option<ServoUrl>,
+    /// <https://html.spec.whatwg.org/multipage/#navigation-params-iframe-referrer-policy>
+    iframe_element_referrer_policy: ReferrerPolicy,
 }
 
 /// The context required for asynchronously fetching a document
@@ -935,7 +938,12 @@ pub(crate) struct ParserContext {
     /// To report CSP violations to the global that initiated the navigation
     parent_info: Option<PipelineId>,
     target_snapshot_params: TargetSnapshotParams,
-    load_origin: LoadOrigin,
+    /// The source origin this load if this navigation was initiated by script.
+    /// This is used to ensure that `about:blank` and `about:srcdoc` pages are
+    /// able to inherit the aliased [`MutableOrigin`] of their initiating pages
+    /// properly. In the case that the initiator is in another event loop, this
+    /// will be a non-aliased copy of the origin.
+    source_origin: Option<MutableOrigin>,
     document: Option<Trusted<Document>>,
 }
 
@@ -947,7 +955,7 @@ impl ParserContext {
         creation_sandboxing_flag_set: SandboxingFlagSet,
         parent_info: Option<PipelineId>,
         target_snapshot_params: TargetSnapshotParams,
-        load_origin: LoadOrigin,
+        source_origin: Option<MutableOrigin>,
     ) -> ParserContext {
         ParserContext {
             parser: None,
@@ -965,9 +973,10 @@ impl ParserContext {
                 final_sandboxing_flag_set: creation_sandboxing_flag_set,
                 resource_header: vec![],
                 about_base_url: Default::default(),
+                iframe_element_referrer_policy: Default::default(),
             },
             target_snapshot_params,
-            load_origin,
+            source_origin,
             document: None,
         }
     }
@@ -1014,11 +1023,27 @@ impl ParserContext {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#initialise-the-document-object>
-    fn initialize_document_object(&self, document: &Document) {
+    fn initialize_document_object(&self, cx: &mut JSContext, document: &Document) {
         // Step 9. Let document be a new Document, with
+        // policy container: navigationParams's policy container
         document.set_policy_container(self.navigation_params.policy_container.clone());
+        // active sandboxing flag: set navigationParams's final sandboxing flag set
         document.set_active_sandboxing_flag_set(self.navigation_params.final_sandboxing_flag_set);
+        // current document readiness: "loading"
+        document.set_document_readiness_to_loading_for_initialization();
+        // about base URL: navigationParams's about base URL
         document.set_about_base_url(self.navigation_params.about_base_url.clone());
+        // Step 11. Set document's internal ancestor origin objects list to the result of
+        // running the internal ancestor origin objects list creation steps given
+        // document and navigationParams's iframe element referrer policy.
+        document.set_internal_ancestor_origin_objects_list(
+            document.internal_ancestor_origin_objects_list_creation_steps(
+                &self.navigation_params.iframe_element_referrer_policy,
+            ),
+        );
+        // Step 12. Set document's ancestor origins list to the result of
+        // running the ancestor origins list creation steps given document.
+        document.set_ancestor_origins_list(&document.ancestor_origins_list_creation_steps(cx));
         // Step 17. Process link headers given document, navigationParams's response, and "pre-media".
         process_link_headers(
             &self.navigation_params.link_headers,
@@ -1083,7 +1108,7 @@ impl ParserContext {
             // Return the result of loading an HTML document, given navigationParams.
             MediaType::Html => self.load_html_document(cx, document),
             // Return the result of loading an XML document given navigationParams and type.
-            MediaType::Xml => self.load_xml_document(document),
+            MediaType::Xml => self.load_xml_document(cx, document),
             // Return the result of loading a text document given navigationParams and type.
             MediaType::JavaScript | MediaType::Text | MediaType::Css => {
                 self.load_text_document(cx, parser.expect("Must have a parser for text"))
@@ -1119,7 +1144,7 @@ impl ParserContext {
         if let Some(parser) = parser {
             parser.parse_bytes_chunk(
                 cx,
-                std::mem::take(&mut self.navigation_params.resource_header),
+                std::mem::take(&mut self.navigation_params.resource_header).as_ref(),
             );
         }
     }
@@ -1128,7 +1153,7 @@ impl ParserContext {
     fn load_html_document(&mut self, cx: &mut JSContext, document: &Document) {
         // Step 1. Let document be the result of creating and initializing a
         // Document object given "html", "text/html", and navigationParams.
-        self.initialize_document_object(document);
+        self.initialize_document_object(cx, document);
         // Step 2. If document's URL is about:blank, then populate with html/head/body given document.
         if document.is_initial_about_blank() {
             populate_about_blank(cx, document);
@@ -1140,13 +1165,13 @@ impl ParserContext {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#read-xml>
-    fn load_xml_document(&mut self, document: &Document) {
+    fn load_xml_document(&mut self, cx: &mut JSContext, document: &Document) {
         // When faced with displaying an XML file inline, provided navigation params navigationParams
         // and a string type, user agents must follow the requirements defined in XML and Namespaces in XML,
         // XML Media Types, DOM, and other relevant specifications to create and initialize a
         // Document object document, given "xml", type, and navigationParams, and return that Document.
         // They must also create a corresponding XML parser. [XML] [XMLNS] [RFC7303] [DOM]
-        self.initialize_document_object(document);
+        self.initialize_document_object(cx, document);
         // The first task that the networking task source places on the task queue while fetching
         // runs must process link headers given document, navigationParams's response, and "media",
         // after the task has been processed by the XML parser.
@@ -1157,7 +1182,7 @@ impl ParserContext {
     fn load_text_document(&mut self, cx: &mut JSContext, parser: &ServoParser) {
         // Step 1. Let document be the result of creating and initializing a Document
         // object given "html", type, and navigationParams.
-        self.initialize_document_object(&parser.document);
+        self.initialize_document_object(cx, &parser.document);
         // Step 4. Create an HTML parser and associate it with the document.
         // Act as if the tokenizer had emitted a start tag token with the tag name "pre" followed by
         // a single U+000A LINE FEED (LF) character, and switch the HTML parser's tokenizer to the PLAINTEXT state.
@@ -1168,6 +1193,8 @@ impl ParserContext {
         parser.push_string_input_chunk(page);
         parser.parse_sync(cx);
         parser.tokenizer.set_plaintext_state();
+        // Step 3. Set document's mode to "no-quirks".
+        parser.document.set_quirks_mode(ServoQuirksMode::NoQuirks);
         // The first task that the networking task source places on the task queue while fetching
         // runs must process link headers given document, navigationParams's response, and "media",
         // after the task has been processed by the HTML parser.
@@ -1184,7 +1211,7 @@ impl ParserContext {
     ) {
         // Step 1. Let document be the result of creating and initializing a Document
         // object given "html", type, and navigationParams.
-        self.initialize_document_object(&parser.document);
+        self.initialize_document_object(cx, &parser.document);
         // Step 8. Act as if the user agent had stopped parsing document.
         self.is_synthesized_document = true;
         parser.last_chunk_received.set(true);
@@ -1192,6 +1219,8 @@ impl ParserContext {
         let page = "<html><body></body></html>".into();
         parser.push_string_input_chunk(page);
         parser.parse_sync(cx);
+        // Step 2. Set document's mode to "no-quirks".
+        parser.document.set_quirks_mode(ServoQuirksMode::NoQuirks);
 
         let doc = &parser.document;
         // Step 5. Set the appropriate attribute of the element host element, as described below,
@@ -1248,7 +1277,7 @@ impl ParserContext {
 
     /// Load a JSON document with a pretty-printing, interactive viewer.
     fn load_json_document(&mut self, cx: &mut JSContext, parser: &ServoParser) {
-        self.initialize_document_object(&parser.document);
+        self.initialize_document_object(cx, &parser.document);
         parser.push_string_input_chunk(resources::read_string(Resource::JsonViewerHTML));
         parser.parse_sync(cx);
         parser.tokenizer.set_plaintext_state();
@@ -1289,23 +1318,28 @@ impl ParserContext {
             .queue_entry(performance_entry.upcast::<PerformanceEntry>());
     }
 
-    fn finish_synchronous_load(&self, cx: &mut JSContext, document: &Document) {
-        document.set_ready_state(cx, DocumentReadyState::Complete);
-        document.set_current_parser(None);
-        document.start_the_end_loading_phase();
-        document.finish_load(LoadType::PageSource(self.url.clone()), cx);
-    }
-}
+    fn finish_synchronous_load_for_initial_about_blank(
+        &self,
+        cx: &mut JSContext,
+        document: &Document,
+    ) {
+        // Synchronous loads for initial `about:blank` always start in the `Complete` state
+        // which is why we do not notify the embedder of completion via
+        // `Document::update_the_current_document_readiness`.
+        debug_assert_eq!(document.ReadyState(), DocumentReadyState::Complete);
 
-impl FetchResponseListener for ParserContext {
-    fn process_request_body(&mut self, _: RequestId) {}
+        document.set_current_parser(None);
+        document.finish_load(LoadType::PageSource(self.url.clone()), cx);
+
+        document.notify_embedder_of_load_completion();
+    }
 
     /// Implements parts of
     /// <https://html.spec.whatwg.org/multipage/#attempt-to-populate-the-history-entry's-document>
-    fn process_response(
+    pub(crate) fn process_response(
         &mut self,
+        script_thread: &ScriptThread,
         cx: &mut JSContext,
-        _: RequestId,
         meta_result: Result<FetchMetadata, NetworkError>,
     ) {
         let (metadata, mut error) = match meta_result {
@@ -1342,17 +1376,25 @@ impl FetchResponseListener for ParserContext {
         // Step 21.9. Set responsePolicyContainer to the result of creating a
         // policy container from a fetch response given response and request's
         // reserved client.
-        let (policy_container, endpoints_list, link_headers) = match metadata.as_ref() {
-            None => (PolicyContainer::default(), None, vec![]),
-            Some(metadata) => (
-                Self::create_policy_container_from_fetch_response(metadata),
-                ReportingEndpoint::parse_reporting_endpoints_header(
-                    &self.url.clone(),
-                    &metadata.headers,
-                ),
-                extract_links_from_headers(&metadata.headers),
-            ),
-        };
+        let (policy_container, endpoints_list, link_headers, content_language) = metadata
+            .as_ref()
+            .map(|metadata| {
+                (
+                    Self::create_policy_container_from_fetch_response(metadata),
+                    ReportingEndpoint::parse_reporting_endpoints_header(
+                        &self.url.clone(),
+                        &metadata.headers,
+                    ),
+                    extract_links_from_headers(&metadata.headers),
+                    metadata
+                        .headers
+                        .as_ref()
+                        .and_then(|headers| headers.get("Content-Language"))
+                        .and_then(|header| header.to_str().ok())
+                        .map(|string| string.to_owned()),
+                )
+            })
+            .unwrap_or_default();
 
         // Step 21.10. Set finalSandboxFlags to the union of targetSnapshotParams's
         // sandboxing flags and responsePolicyContainer's CSP list's CSP-derived
@@ -1367,19 +1409,13 @@ impl FetchResponseListener for ParserContext {
         // Step 21.11. Set responseOrigin to the result of determining the origin
         // given response's URL, finalSandboxFlags, and entry's document state's
         // initiator origin.
-        let source_origin = match self.load_origin {
-            LoadOrigin::Script(ref snapshot) => {
-                Some(MutableOrigin::from_snapshot(snapshot.clone()))
-            },
-            _ => None,
-        };
         let origin = determine_the_origin(
             metadata.as_ref().map(|metadata| &metadata.final_url),
             final_sandboxing_flag_set,
-            source_origin,
+            self.source_origin.clone(),
         );
 
-        let Some(document) = ScriptThread::page_headers_available(
+        let Some(document) = script_thread.handle_page_headers_available(
             self.webview_id,
             self.pipeline_id,
             metadata.as_ref(),
@@ -1447,6 +1483,10 @@ impl FetchResponseListener for ParserContext {
         if let Some(endpoints) = endpoints_list {
             window.set_endpoints_list(endpoints);
         }
+        // https://html.spec.whatwg.org/multipage/#language
+        // > then language information from a higher-level protocol (such as HTTP),
+        // > if any, must be used as the final fallback language instead
+        document.set_default_language(content_language);
         if let Some(parser) = document.get_current_parser() {
             self.parser = Some(Trusted::new(&*parser));
         }
@@ -1457,6 +1497,9 @@ impl FetchResponseListener for ParserContext {
             link_headers,
             about_base_url: document.about_base_url(),
             resource_header: vec![],
+            iframe_element_referrer_policy: self
+                .target_snapshot_params
+                .iframe_element_referrer_policy,
         };
         self.submit_resource_timing(cx);
 
@@ -1527,7 +1570,7 @@ impl FetchResponseListener for ParserContext {
         }
     }
 
-    fn process_response_chunk(&mut self, cx: &mut JSContext, _: RequestId, payload: Vec<u8>) {
+    pub(crate) fn process_response_chunk(&mut self, cx: &mut JSContext, payload: Bytes) {
         if self.is_synthesized_document {
             return;
         }
@@ -1544,23 +1587,22 @@ impl FetchResponseListener for ParserContext {
             // https://mimesniff.spec.whatwg.org/#read-the-resource-header
             self.navigation_params
                 .resource_header
-                .extend_from_slice(&payload);
+                .extend_from_slice(payload.as_ref());
             // the number of bytes in buffer is greater than or equal to 1445.
             if self.navigation_params.resource_header.len() >= 1445 {
                 self.load_document(cx, Some(&parser), &document);
             }
         } else {
-            parser.parse_bytes_chunk(cx, payload);
+            parser.parse_bytes_chunk(cx, payload.as_ref());
         }
     }
 
     // This method is called via script_thread::handle_fetch_eof, so we must call
     // submit_resource_timing in this function
     // Resource listeners are called via net_traits::Action::process, which handles submission for them
-    fn process_response_eof(
+    pub(crate) fn process_response_eof(
         mut self,
         cx: &mut JSContext,
-        _: RequestId,
         status: Result<(), NetworkError>,
         timing: ResourceFetchTiming,
     ) {
@@ -1612,12 +1654,8 @@ impl FetchResponseListener for ParserContext {
         }
 
         if document.is_initial_about_blank() {
-            self.finish_synchronous_load(cx, &document);
+            self.finish_synchronous_load_for_initial_about_blank(cx, &document);
         }
-    }
-
-    fn process_csp_violations(&mut self, _: &mut JSContext, _: RequestId, _: Vec<Violation>) {
-        unreachable!("Script_thread should handle reporting violations for parser contexts");
     }
 }
 
@@ -2167,6 +2205,7 @@ fn create_element_for_token(
     let element = Element::create(cx, name, is, document, creator, creation_mode, None);
 
     // Step 11. Append each attribute in the given token to element.
+    element.attrs().reserve_exact(attrs.len());
     for attr in attrs {
         element.set_attribute_from_parser(cx, attr.name, attr.value);
     }
@@ -2327,4 +2366,72 @@ fn populate_about_blank(cx: &mut JSContext, document: &Document) {
     let _ = html.upcast::<Node>().AppendChild(cx, head.upcast());
     // Step 6. Append body to html.
     let _ = html.upcast::<Node>().AppendChild(cx, body.upcast());
+}
+
+impl Document {
+    /// <https://html.spec.whatwg.org/multipage/#internal-ancestor-origin-objects-list-creation-steps>
+    fn internal_ancestor_origin_objects_list_creation_steps(
+        &self,
+        referrer_policy: &ReferrerPolicy,
+    ) -> Vec<ImmutableOrigin> {
+        // Step 1. Let output be « ».
+        let mut output = vec![];
+        // Step 2. Let parentDoc be document's container document.
+        // Step 4. Assert: parentDoc is fully active.
+        // Step 5. Let ancestorOrigins be parentDoc's internal ancestor origin objects list.
+        let window_proxy = self.window().window_proxy();
+        let Some((parent_origin, ancestor_origins)) =
+            window_proxy.parent_origin_and_internal_ancestor_origin_objects_list()
+        else {
+            // Step 3. If parentDoc is null, then return output.
+            return output;
+        };
+        // Step 6. Let masked be false.
+        let mut masked =
+            // Step 7. If referrerPolicy is "no-referrer", then set masked to true.
+            *referrer_policy == ReferrerPolicy::NoReferrer ||
+            // Step 8. Otherwise, if referrerPolicy is "same-origin" and parentDoc's origin
+            // is not same origin with document's origin, then set masked to true.
+            (*referrer_policy == ReferrerPolicy::SameOrigin && !parent_origin.same_origin(&self.origin()));
+        // Step 9. If masked is true, then append a new opaque origin to output.
+        if masked {
+            output.push(ImmutableOrigin::new_opaque());
+        } else {
+            // Step 10. Otherwise, append parentDoc's origin to output.
+            output.push(parent_origin.immutable().clone());
+        }
+        // Step 11. For each ancestorOrigin of ancestorOrigins:
+        for ancestor_origin in ancestor_origins {
+            // Step 11.1. If masked is true and ancestorOrigin is same origin with parentDoc's origin,
+            // then append a new opaque origin to output and continue.
+            if masked && ancestor_origin.same_origin(&parent_origin) {
+                output.push(ImmutableOrigin::new_opaque());
+                continue;
+            }
+            // Step 11.2. Append ancestorOrigin to output and set masked to false.
+            output.push(ancestor_origin.clone());
+            masked = false;
+        }
+        // Step 12. Return output.
+        output
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#ancestor-origins-list-creation-steps>
+    fn ancestor_origins_list_creation_steps(&self, cx: &mut JSContext) -> DomRoot<DOMStringList> {
+        // Step 1. Let ancestorOrigins be document's internal ancestor origin objects list.
+        // Step 2. Assert: ancestorOrigins is not null.
+        let ancestor_origins = self.internal_ancestor_origin_objects_list();
+        let ancestor_origins = ancestor_origins
+            .as_ref()
+            .expect("Must always have initialized ancestor origin objects list");
+        // Step 3. Let output be « ».
+        let mut output = Vec::with_capacity(ancestor_origins.len());
+        // Step 4. For each origin of ancestorOrigins:
+        for origin in ancestor_origins {
+            // Step 4.1. Append the serialization of origin to output.
+            output.push(origin.ascii_serialization().into());
+        }
+        // Step 5. Return a new DOMStringList object whose associated list is output.
+        DOMStringList::new(cx, &self.global(), output)
+    }
 }

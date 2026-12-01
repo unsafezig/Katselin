@@ -41,7 +41,6 @@ use crate::dom::bindings::codegen::Bindings::HTMLTextAreaElementBinding::HTMLTex
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{NodeConstants, NodeMethods};
 use crate::dom::bindings::codegen::Bindings::NodeListBinding::NodeListMethods;
 use crate::dom::bindings::codegen::Bindings::RadioNodeListBinding::RadioNodeListMethods;
-use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::RadioNodeListOrElement;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::{Castable, ElementTypeId, HTMLElementTypeId, NodeTypeId};
@@ -55,7 +54,7 @@ use crate::dom::customelementregistry::CallbackReaction;
 use crate::dom::document::Document;
 use crate::dom::domtokenlist::DOMTokenList;
 use crate::dom::element::attributes::storage::AttrRef;
-use crate::dom::element::{AttributeMutation, AttributeMutationReason, Element};
+use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::file::File;
@@ -75,6 +74,9 @@ use crate::dom::html::htmlobjectelement::HTMLObjectElement;
 use crate::dom::html::htmloutputelement::HTMLOutputElement;
 use crate::dom::html::htmlselectelement::HTMLSelectElement;
 use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
+use crate::dom::html::links::relations::{
+    LinkRelations, get_element_target, valid_navigable_target_name_or_keyword,
+};
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeFlags, NodeTraits, UnbindContext, VecPreOrderInsertionHelper};
 use crate::dom::nodelist::{NodeList, RadioListMode};
@@ -84,7 +86,6 @@ use crate::dom::types::{DocumentFragment, HTMLIFrameElement};
 use crate::dom::window::Window;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::fetch::body::Extractable;
-use crate::links::{LinkRelations, get_element_target, valid_navigable_target_name_or_keyword};
 use crate::navigation::navigate;
 
 /// <https://html.spec.whatwg.org/multipage/#the-form-element>
@@ -163,9 +164,9 @@ impl HTMLFormElement {
                 RadioListMode::ControlsExceptImageInputs => {
                     if child
                         .downcast::<HTMLElement>()
-                        .is_some_and(|c| c.is_listed_element())
-                        && (child.get_id().is_some_and(|i| i == *name)
-                            || child.get_name().is_some_and(|n| n == *name))
+                        .is_some_and(|c| c.is_listed_element()) &&
+                        (child.get_id().is_some_and(|i| i == *name) ||
+                            child.get_name().is_some_and(|n| n == *name))
                     {
                         if let Some(inp) = child.downcast::<HTMLInputElement>() {
                             // input, only return it if it's not image-button state
@@ -178,9 +179,9 @@ impl HTMLFormElement {
                     return false;
                 },
                 RadioListMode::Images => {
-                    return child.is::<HTMLImageElement>()
-                        && (child.get_id().is_some_and(|i| i == *name)
-                            || child.get_name().is_some_and(|n| n == *name));
+                    return child.is::<HTMLImageElement>() &&
+                        (child.get_id().is_some_and(|i| i == *name) ||
+                            child.get_name().is_some_and(|n| n == *name));
                 },
             }
         }
@@ -199,7 +200,7 @@ impl HTMLFormElement {
             .iter()
             .filter(|n| HTMLFormElement::filter_for_radio_list(mode, n, name))
             .nth(index as usize)
-            .map(|n| UnrootedDom::upcast(UnrootedDom::from_dom(n.clone(), no_gc)))
+            .map(|node| UnrootedDom::upcast(node.as_unrooted(no_gc)))
     }
 
     pub(crate) fn count_for_radio_list(&self, mode: RadioListMode, name: &Atom) -> u32 {
@@ -526,8 +527,8 @@ impl HTMLFormElementMethods<crate::DomTypeHolder> for HTMLFormElement {
         })
     }
 
-    // https://html.spec.whatwg.org/multipage/#the-form-element:supported-property-names
-    fn SupportedPropertyNames(&self, _: &NoGC) -> Vec<DOMString> {
+    /// <https://html.spec.whatwg.org/multipage/#the-form-element:supported-property-names>
+    fn SupportedPropertyNames(&self, no_gc: &NoGC) -> Vec<DOMString> {
         // Step 1
         #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
         enum SourcedNameSource {
@@ -622,8 +623,8 @@ impl HTMLFormElementMethods<crate::DomTypeHolder> for HTMLFormElement {
         sourced_names_vec.sort_by(|a, b| {
             if a.element
                 .upcast::<Node>()
-                .CompareDocumentPosition(b.element.upcast::<Node>())
-                == 0
+                .CompareDocumentPosition(no_gc, b.element.upcast::<Node>()) ==
+                0
             {
                 if a.source.is_past() && b.source.is_past() {
                     b.source.cmp(&a.source)
@@ -633,9 +634,9 @@ impl HTMLFormElementMethods<crate::DomTypeHolder> for HTMLFormElement {
             } else if a
                 .element
                 .upcast::<Node>()
-                .CompareDocumentPosition(b.element.upcast::<Node>())
-                & NodeConstants::DOCUMENT_POSITION_FOLLOWING
-                == NodeConstants::DOCUMENT_POSITION_FOLLOWING
+                .CompareDocumentPosition(no_gc, b.element.upcast::<Node>()) &
+                NodeConstants::DOCUMENT_POSITION_FOLLOWING ==
+                NodeConstants::DOCUMENT_POSITION_FOLLOWING
             {
                 std::cmp::Ordering::Less
             } else {
@@ -839,40 +840,42 @@ impl HTMLFormElement {
         // Step 19. If the submitter element is a submit button and it has a formtarget attribute,
         // then set formTarget to the formtarget attribute value.
         let form_target_attribute = submitter.target();
-        let form_target = if submitter.is_submit_button()
-            && valid_navigable_target_name_or_keyword(&form_target_attribute)
+        let form_target = if submitter.is_submit_button() &&
+            valid_navigable_target_name_or_keyword(&form_target_attribute)
         {
             Some(form_target_attribute)
         } else {
             // Step 18. Let formTarget be null.
             None
         };
-        // Step 20. Let target be the result of getting an element's target given submitter's form owner and formTarget.
+        // Step 20. Let target be the result of getting an element's target given
+        // submitter's form owner and formTarget.
         let form_owner = submitter.form_owner();
         let form = form_owner.as_deref().unwrap_or(self);
         let target = get_element_target(form.upcast::<Element>(), form_target);
 
-        // Step 21. Let noopener be the result of getting an element's noopener with form, parsed action, and target.
+        // Step 21. Let noopener be the result of getting an element's noopener with form,
+        // parsed action, and target.
         let noopener = self.relations.get().get_element_noopener(target.as_ref());
 
-        // Step 22. Let targetNavigable be the first return value of applying the rules for choosing a navigable given target,
-        // form's node navigable, and noopener.
-        let source = doc.browsing_context().unwrap();
-        let (maybe_chosen, _new) =
-            source.choose_browsing_context(cx, target.unwrap_or_default(), noopener);
-
-        let Some(chosen) = maybe_chosen else {
+        // Step 22. Let targetNavigable be the first return value of applying the rules
+        // for choosing a navigable given target, form's node navigable, and noopener.
+        let Some(chosen) = doc.browsing_context().and_then(|source| {
+            source
+                .choose_a_navigable(cx, target.unwrap_or_default(), noopener)
+                .0
+        }) else {
             // Step 23. If targetNavigable is null, then return.
             return;
         };
-        let target_document = match chosen.document() {
-            Some(doc) => doc,
-            None => return,
+
+        let Some(target_document) = chosen.document() else {
+            return;
         };
 
         // Step 24. Let historyHandling be "auto".
-        // Step 25. If form document equals targetNavigable's active document, and form document has not yet completely loaded,
-        // then set historyHandling to "replace".
+        // Step 25. If form document equals targetNavigable's active document, and form
+        // document has not yet completely loaded, then set historyHandling to "replace".
         let history_handling = if doc == target_document && !doc.completely_loaded() {
             NavigationHistoryBehavior::Replace
         } else {
@@ -884,7 +887,7 @@ impl HTMLFormElement {
             LoadOrigin::Script(doc.origin().snapshot()),
             action_components,
             target_document.about_base_url(),
-            None,
+            Some(doc.pipeline_id()),
             target_window.as_global_scope().get_referrer(),
             target_document.get_referrer_policy(),
             Some(target_window.as_global_scope().is_secure_context()),
@@ -922,11 +925,11 @@ impl HTMLFormElement {
                 );
             },
             // https://html.spec.whatwg.org/multipage/#submit-get-action
-            ("file", _)
-            | ("about", _)
-            | ("data", FormMethod::Post)
-            | ("ftp", _)
-            | ("javascript", _) => {
+            ("file", _) |
+            ("about", _) |
+            ("data", FormMethod::Post) |
+            ("ftp", _) |
+            ("javascript", _) => {
                 self.plan_to_navigate(load_data, target_window, history_handling);
             },
             ("mailto", FormMethod::Post) => {
@@ -1063,10 +1066,11 @@ impl HTMLFormElement {
         // 2. If the form element's link types include the noreferrer keyword,
         //    then set referrerPolicy to "no-referrer".
         // Note: both steps done below.
-        let elem = self.upcast::<Element>();
-        let referrer = match elem.get_attribute_string_value(&local_name!("rel")) {
+        let document = self.owner_document();
+        let element = self.upcast::<Element>();
+        let referrer = match element.get_attribute_string_value(&local_name!("rel")) {
             Some(link_types) if link_types.contains("noreferrer") => Referrer::NoReferrer,
-            _ => target.as_global_scope().get_referrer(),
+            _ => document.window().as_global_scope().get_referrer(),
         };
 
         // 3. If the form has a non-null planned navigation, remove it from its task queue.
@@ -1075,9 +1079,8 @@ impl HTMLFormElement {
             .set(self.planned_navigation.get().wrapping_add(1));
         let planned_navigation = self.planned_navigation.get();
 
-        // Note: we start to use
-        // the beginnings of an `ongoing_navigation` concept,
-        // to cancel planned navigations as part of
+        // Note: we start to use the beginnings of an `ongoing_navigation` concept, to
+        // cancel planned navigations as part of
         // <https://html.spec.whatwg.org/multipage/#nav-stop>
         //
         // The concept of ongoing navigation must be separated from the form's
@@ -1092,15 +1095,14 @@ impl HTMLFormElement {
         // in the task). See <https://github.com/whatwg/html/issues/11562>.
         let ongoing_navigation = target.set_ongoing_navigation();
 
-        let referrer_policy = target.Document().get_referrer_policy();
-        load_data.creator_pipeline_id = Some(target.pipeline_id());
+        let referrer_policy = document.get_referrer_policy();
         load_data.referrer = referrer;
         load_data.referrer_policy = referrer_policy;
 
         // Note the pending form navigation if this is an iframe;
         // necessary for deciding whether to run the iframe load event steps.
-        if let Some(window_proxy) = target.undiscarded_window_proxy()
-            && let Some(frame) = window_proxy
+        if let Some(window_proxy) = target.undiscarded_window_proxy() &&
+            let Some(frame) = window_proxy
                 .frame_element()
                 .and_then(|e| e.downcast::<HTMLIFrameElement>())
         {
@@ -1289,7 +1291,7 @@ impl HTMLFormElement {
                         let custom = child.downcast::<HTMLElement>().unwrap();
                         if custom.is_form_associated_custom_element() {
                             // https://html.spec.whatwg.org/multipage/#face-entry-construction
-                            let internals = custom.upcast::<Element>().ensure_element_internals(cx);
+                            let internals = custom.ensure_element_internals(cx);
                             internals.perform_entry_construction(&mut data_set);
                             // Otherwise no form value has been set so there is nothing to do.
                         }
@@ -1311,8 +1313,8 @@ impl HTMLFormElement {
                 .downcast::<HTMLInputElement>()
                 .is_some_and(|input| input.is_auto_directionality_form_associated_element());
             let is_textarea_element = child_element.is::<HTMLTextAreaElement>();
-            if !dirname.is_empty()
-                && (is_input_auto_directionality_form_associated_element || is_textarea_element)
+            if !dirname.is_empty() &&
+                (is_input_auto_directionality_form_associated_element || is_textarea_element)
             {
                 // Step: 5.11.2 Let dir be the string "ltr" if the directionality of the element is 'ltr',
                 // and "rtl" otherwise (i.e., when the directionality of the element is 'rtl').
@@ -1320,7 +1322,7 @@ impl HTMLFormElement {
 
                 // Step: 5.11.3 Create an entry with dirname and dir, and append it to entry list.
                 data_set.push(FormDatum {
-                    ty: DOMString::from("string"),
+                    ty: DOMString::from_static("string"),
                     name: dirname,
                     value: FormDatumValue::String(dir),
                 });
@@ -1455,11 +1457,11 @@ impl Element {
         };
         matches!(
             element_type,
-            HTMLElementTypeId::HTMLInputElement
-                | HTMLElementTypeId::HTMLSelectElement
-                | HTMLElementTypeId::HTMLTextAreaElement
-                | HTMLElementTypeId::HTMLOutputElement
-                | HTMLElementTypeId::HTMLElement
+            HTMLElementTypeId::HTMLInputElement |
+                HTMLElementTypeId::HTMLSelectElement |
+                HTMLElementTypeId::HTMLTextAreaElement |
+                HTMLElementTypeId::HTMLOutputElement |
+                HTMLElementTypeId::HTMLElement
         )
     }
 
@@ -1476,8 +1478,8 @@ impl Element {
             textarea_element.reset(cx);
         } else if let Some(output_element) = self.downcast::<HTMLOutputElement>() {
             output_element.reset(cx);
-        } else if let Some(html_element) = self.downcast::<HTMLElement>()
-            && html_element.is_form_associated_custom_element()
+        } else if let Some(html_element) = self.downcast::<HTMLElement>() &&
+            html_element.is_form_associated_custom_element()
         {
             ScriptThread::enqueue_callback_reaction(
                 cx,
@@ -1679,7 +1681,7 @@ impl FormSubmitterElement<'_> {
         }
     }
 
-    // https://html.spec.whatwg.org/multipage/#concept-submit-button
+    /// <https://html.spec.whatwg.org/multipage/#concept-submit-button>
     pub(crate) fn is_submit_button(&self) -> bool {
         match *self {
             // https://html.spec.whatwg.org/multipage/#image-button-state-(type=image)
@@ -1691,7 +1693,7 @@ impl FormSubmitterElement<'_> {
         }
     }
 
-    // https://html.spec.whatwg.org/multipage/#form-owner
+    /// <https://html.spec.whatwg.org/multipage/#form-owner>
     pub(crate) fn form_owner(&self) -> Option<DomRoot<HTMLFormElement>> {
         match *self {
             FormSubmitterElement::Button(button_el) => button_el.form_owner(),
@@ -1737,9 +1739,9 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
             .find_map(DomRoot::downcast::<HTMLFormElement>);
 
         // Step 1
-        if old_owner.is_some()
-            && !(self.is_listed() && has_form_id)
-            && nearest_form_ancestor == old_owner
+        if old_owner.is_some() &&
+            !(self.is_listed() && has_form_id) &&
+            nearest_form_ancestor == old_owner
         {
             return;
         }
@@ -1772,8 +1774,8 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
                 new_owner.add_control(cx, self);
             }
             // https://html.spec.whatwg.org/multipage/#custom-element-reactions:reset-the-form-owner
-            if let Some(html_elem) = elem.downcast::<HTMLElement>()
-                && html_elem.is_form_associated_custom_element()
+            if let Some(html_elem) = elem.downcast::<HTMLElement>() &&
+                html_elem.is_form_associated_custom_element()
             {
                 ScriptThread::enqueue_callback_reaction(
                     cx,
@@ -1791,7 +1793,7 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
     /// <https://html.spec.whatwg.org/multipage/#association-of-controls-and-forms>
     fn form_attribute_mutated(&self, cx: &mut JSContext, mutation: AttributeMutation) {
         match mutation {
-            AttributeMutation::Set(..) => {
+            AttributeMutation::Set(_) => {
                 self.register_if_necessary();
             },
             AttributeMutation::Removed => {
@@ -1837,10 +1839,7 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
         node.set_flag(NodeFlags::PARSER_ASSOCIATED_FORM_OWNER, false);
 
         if !must_skip_reset {
-            self.form_attribute_mutated(
-                cx,
-                AttributeMutation::Set(None, AttributeMutationReason::Directly),
-            );
+            self.form_attribute_mutated(cx, AttributeMutation::Set(None));
         }
     }
 
@@ -1901,11 +1900,11 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#candidate-for-constraint-validation>
-    fn is_candidate_for_constraint_validation(&self) -> bool {
+    fn is_candidate_for_constraint_validation(&self, no_gc: &NoGC) -> bool {
         let element = self.to_element();
         let html_element = element.downcast::<HTMLElement>();
         if let Some(html_element) = html_element {
-            html_element.is_submittable_element() || element.is_instance_validatable()
+            html_element.is_submittable_element() || element.is_instance_validatable(no_gc)
         } else {
             false
         }

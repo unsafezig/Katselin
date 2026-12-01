@@ -10,9 +10,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use app_units::Au;
+use bitflags::bitflags;
 use embedder_traits::UntrustedNodeAddress;
 use euclid::{Point2D, Rect, Size2D};
-use itertools::Itertools;
 use layout_api::{
     AxesOverflow, BoxAreaType, CSSPixelRectVec, DangerousStyleElementOf, LayoutElement,
     LayoutElementType, LayoutNode, LayoutNodeType, OffsetParentResponse, PhysicalSides,
@@ -60,13 +60,11 @@ use crate::layout_impl::LayoutThread;
 use crate::style_ext::ComputedValuesExt;
 use crate::taffy::SpecificTaffyGridInfo;
 
-/// Get a scroll node that would represents this [`ServoLayoutNode`]'s transform and
-/// calculate its cumulative transform from its root scroll node to the scroll node.
-fn root_transform_for_layout_node(
+/// Calculate the cumulative transform from the root scroll node for `fragments`.
+fn root_transform_for_fragments(
     scroll_tree: &ScrollTree,
-    node: ServoLayoutNode<'_>,
+    fragments: &[Fragment],
 ) -> Option<FastLayoutTransform> {
-    let fragments = node.fragments_for_pseudo(None);
     let box_fragment = fragments
         .first()
         .and_then(Fragment::retrieve_box_fragment)?;
@@ -93,39 +91,50 @@ pub(crate) fn process_padding_request(node: ServoLayoutNode<'_>) -> Option<Physi
     )
 }
 
+bitflags! {
+    #[derive(Clone, Copy)]
+    pub(crate) struct BoxAreaInclusion: u8 {
+        const Transforms = 1 << 0;
+        const Inlines = 1 << 1;
+    }
+}
+
 pub(crate) fn process_box_area_request(
     layout_thread: &LayoutThread,
     stacking_context_tree: &StackingContextTree,
     node: ServoLayoutNode<'_>,
     area: BoxAreaType,
-    exclude_transform_and_inline: bool,
+    inclusion: BoxAreaInclusion,
 ) -> Option<Rect<Au, CSSPixel>> {
-    let fragments = node.fragments_for_pseudo(None);
-    let mut rects = fragments
-        .iter()
-        .filter(|fragment| {
-            !exclude_transform_and_inline
-                || fragment
-                    .retrieve_box_fragment()
-                    .is_none_or(|fragment| !fragment.with_style().is_inline_box())
-        })
-        .filter_map(|node| node.cumulative_box_area_rect(area, layout_thread.into()))
-        .peekable();
+    // Borrow fragments to avoid cloning on this hot path for accessibility and
+    // `getBoundingClientRect()`.
+    node.with_fragments(|fragments| {
+        let mut rects = fragments
+            .iter()
+            .filter(|fragment| {
+                inclusion.contains(BoxAreaInclusion::Inlines) ||
+                    fragment
+                        .retrieve_box_fragment()
+                        .is_none_or(|fragment| !fragment.with_style().is_inline_box())
+            })
+            .filter_map(|node| node.cumulative_box_area_rect(area, layout_thread.into()))
+            .peekable();
 
-    rects.peek()?;
-    let rect_union = rects.fold(Rect::zero(), |unioned_rect, rect| rect.union(&unioned_rect));
+        rects.peek()?;
+        let rect_union = rects.fold(Rect::zero(), |unioned_rect, rect| rect.union(&unioned_rect));
 
-    if exclude_transform_and_inline {
-        return Some(rect_union);
-    }
+        if !inclusion.contains(BoxAreaInclusion::Transforms) {
+            return Some(rect_union);
+        }
 
-    let Some(transform) =
-        root_transform_for_layout_node(&stacking_context_tree.paint_info.scroll_tree, node)
-    else {
-        return Some(Rect::new(rect_union.origin, Size2D::zero()));
-    };
+        let Some(transform) =
+            root_transform_for_fragments(&stacking_context_tree.paint_info.scroll_tree, fragments)
+        else {
+            return Some(Rect::new(rect_union.origin, Size2D::zero()));
+        };
 
-    transform_au_rectangle(rect_union, transform)
+        transform_au_rectangle(rect_union, transform)
+    })?
 }
 
 pub(crate) fn process_box_areas_request(
@@ -134,20 +143,21 @@ pub(crate) fn process_box_areas_request(
     node: ServoLayoutNode<'_>,
     area: BoxAreaType,
 ) -> CSSPixelRectVec {
-    let fragments = node
-        .fragments_for_pseudo(None)
+    let fragments = node.fragments_for_pseudo(None);
+    let transform =
+        root_transform_for_fragments(&stacking_context_tree.paint_info.scroll_tree, &fragments);
+
+    let rects = fragments
         .into_iter()
         .filter_map(move |fragment| fragment.cumulative_box_area_rect(area, layout_thread.into()));
 
-    let Some(transform) =
-        root_transform_for_layout_node(&stacking_context_tree.paint_info.scroll_tree, node)
-    else {
-        return fragments
+    let Some(transform) = transform else {
+        return rects
             .map(|rect| Rect::new(rect.origin, Size2D::zero()))
             .collect();
     };
 
-    fragments
+    rects
         .filter_map(move |rect| transform_au_rectangle(rect, transform))
         .collect()
 }
@@ -286,14 +296,14 @@ pub fn process_resolved_style_request(
 
     let computed_style = |fragment: Option<&Fragment>| match longhand_id {
         LonghandId::MinWidth
-            if style.clone_min_width() == Size::Auto
-                && !should_honor_min_size_auto(fragment, style) =>
+            if style.clone_min_width() == Size::Auto &&
+                !should_honor_min_size_auto(fragment, style) =>
         {
             String::from("0px")
         },
         LonghandId::MinHeight
-            if style.clone_min_height() == Size::Auto
-                && !should_honor_min_size_auto(fragment, style) =>
+            if style.clone_min_height() == Size::Auto &&
+                !should_honor_min_size_auto(fragment, style) =>
         {
             String::from("0px")
         },
@@ -333,8 +343,8 @@ pub fn process_resolved_style_request(
     }
 
     let resolve_for_fragment = |fragment: &Fragment| {
-        if let Some(box_fragment) = fragment.retrieve_box_fragment()
-            && style.get_box().position != Position::Static
+        if let Some(box_fragment) = fragment.retrieve_box_fragment() &&
+            style.get_box().position != Position::Static
         {
             let resolved_insets =
                 || box_fragment.calculate_resolved_insets_if_positioned(layout_thread.into());
@@ -375,9 +385,9 @@ pub fn process_resolved_style_request(
         let specific_layout_info = fragment
             .retrieve_box_fragment()
             .and_then(|box_fragment| box_fragment.specific_layout_info().as_deref().cloned());
-        if display.inside() == DisplayInside::Grid
-            && let Some(SpecificLayoutInfo::Grid(info)) = specific_layout_info
-            && let Some(value) = resolve_grid_template(&info, style, longhand_id)
+        if display.inside() == DisplayInside::Grid &&
+            let Some(SpecificLayoutInfo::Grid(info)) = specific_layout_info &&
+            let Some(value) = resolve_grid_template(&info, style, longhand_id)
         {
             return value;
         }
@@ -437,11 +447,11 @@ fn resolved_size_should_be_used_value(fragment: &Fragment) -> bool {
             resolved_size_should_be_used_value(&layout_root.inner())
         },
         Fragment::Box(box_fragment) => !box_fragment.with_style().is_inline_box(),
-        Fragment::Float(_)
-        | Fragment::Positioning(_)
-        | Fragment::AbsoluteOrFixedPositionedPlaceholder(_)
-        | Fragment::Image(_)
-        | Fragment::IFrame(_) => true,
+        Fragment::Float(_) |
+        Fragment::Positioning(_) |
+        Fragment::AbsoluteOrFixedPositionedPlaceholder(_) |
+        Fragment::Image(_) |
+        Fragment::IFrame(_) => true,
         Fragment::Text(_) => false,
     }
 }
@@ -459,8 +469,8 @@ fn should_honor_min_size_auto(fragment: Option<&Fragment>, style: &ComputedValue
         return false;
     };
     let flags = box_fragment.base.flags;
-    flags.contains(FragmentFlags::IS_FLEX_OR_GRID_ITEM)
-        || style.clone_aspect_ratio() != AspectRatio::auto()
+    flags.contains(FragmentFlags::IS_FLEX_OR_GRID_ITEM) ||
+        style.clone_aspect_ratio() != AspectRatio::auto()
 }
 
 fn resolve_grid_template(
@@ -468,32 +478,13 @@ fn resolve_grid_template(
     style: &ComputedValues,
     longhand_id: LonghandId,
 ) -> Option<String> {
-    /// <https://drafts.csswg.org/css-grid/#resolved-track-list-standalone>
-    fn serialize_standalone_non_subgrid_track_list(track_sizes: &[Au]) -> Option<String> {
-        match track_sizes.is_empty() {
-            // Standalone non subgrid grids with empty track lists should compute to `none`.
-            // As of current standard, this behaviour should only invoked by `none` computed value,
-            // therefore we can fallback into computed value resolving.
-            true => None,
-            // <https://drafts.csswg.org/css-grid/#resolved-track-list-standalone>
-            // > - Every track listed individually, whether implicitly or explicitly created,
-            //     without using the repeat() notation.
-            // > - Every track size given as a length in pixels, regardless of sizing function.
-            // > - Adjacent line names collapsed into a single bracketed set.
-            // TODO: implement line names
-            false => Some(
-                track_sizes
-                    .iter()
-                    .map(|size| size.to_css_string())
-                    .join(" "),
-            ),
-        }
-    }
-
     let (track_info, computed_value) = match longhand_id {
-        LonghandId::GridTemplateRows => (&grid_info.rows, &style.get_position().grid_template_rows),
+        LonghandId::GridTemplateRows => (
+            &grid_info.info.rows,
+            &style.get_position().grid_template_rows,
+        ),
         LonghandId::GridTemplateColumns => (
-            &grid_info.columns,
+            &grid_info.info.columns,
             &style.get_position().grid_template_columns,
         ),
         _ => return None,
@@ -503,10 +494,10 @@ fn resolve_grid_template(
         // <https://drafts.csswg.org/css-grid/#resolved-track-list-standalone>
         // > When an element generates a grid container box, the resolved value of its grid-template-rows or
         // > grid-template-columns property in a standalone axis is the used value, serialized with:
-        GenericGridTemplateComponent::None
-        | GenericGridTemplateComponent::TrackList(_)
-        | GenericGridTemplateComponent::Masonry => {
-            serialize_standalone_non_subgrid_track_list(&track_info.sizes)
+        GenericGridTemplateComponent::None |
+        GenericGridTemplateComponent::TrackList(_) |
+        GenericGridTemplateComponent::Masonry => {
+            (!track_info.positions.is_empty()).then(|| track_info.to_track_list_string())
         },
 
         // <https://drafts.csswg.org/css-grid/#resolved-track-list-subgrid>
@@ -657,8 +648,8 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
 
             let flags = parent_fragment.base.flags;
             if flags.intersects(
-                FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT
-                    | FragmentFlags::IS_TABLE_TH_OR_TD_ELEMENT,
+                FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT |
+                    FragmentFlags::IS_TABLE_TH_OR_TD_ELEMENT,
             ) {
                 return Some(OffsetParentFragments {
                     parent: parent_fragment.clone(),
@@ -722,8 +713,8 @@ pub fn process_offset_parent_query(
     let parent_is_static_body_element = parent_fragment
         .base
         .flags
-        .contains(FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT)
-        && parent_fragment.style().get_box().position == Position::Static;
+        .contains(FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT) &&
+        parent_fragment.style().get_box().position == Position::Static;
 
     // For `offsetLeft`:
     // 3. Return the result of subtracting the y-coordinate of the top padding edge of the
@@ -811,6 +802,8 @@ fn containing_block_for_node<'a>(node: ServoLayoutNode<'a>) -> Option<ServoLayou
 
     #[expect(unsafe_code)]
     while let Some(ancestor) = unsafe { current_ancestor.dangerous_flat_tree_parent() } {
+        current_ancestor = ancestor;
+
         let Some((ancestor_style, ancestor_flags)) = style_and_flags_for_node(&ancestor) else {
             continue;
         };
@@ -821,7 +814,6 @@ fn containing_block_for_node<'a>(node: ServoLayoutNode<'a>) -> Option<ServoLayou
         }
 
         current_position_value = ancestor_style.clone_position();
-        current_ancestor = ancestor;
     }
     None
 }
@@ -848,16 +840,16 @@ pub(crate) fn process_scroll_container_query(
     //
     // Note: We only do this for `scrollParent`, which needs to be null. But `scrollIntoView` on the
     // `<body>` or root element should still bring it into view by scrolling the viewport.
-    if query_flags.contains(ScrollContainerQueryFlags::ForScrollParent)
-        && flags.intersects(
+    if query_flags.contains(ScrollContainerQueryFlags::ForScrollParent) &&
+        flags.intersects(
             FragmentFlags::IS_ROOT_ELEMENT | FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT,
         )
     {
         return None;
     }
 
-    if query_flags.contains(ScrollContainerQueryFlags::Inclusive)
-        && style.establishes_scroll_container(flags)
+    if query_flags.contains(ScrollContainerQueryFlags::Inclusive) &&
+        style.establishes_scroll_container(flags)
     {
         return Some(ScrollContainerResponse::Element(
             node.opaque().into(),
@@ -946,7 +938,7 @@ pub fn get_the_text_steps(node: ServoLayoutNode<'_>) -> String {
                 if !s.is_empty() {
                     if max_req_line_break_count > 0 {
                         // Step 5.
-                        output.push_str(&"\u{000A}".repeat(max_req_line_break_count));
+                        output.extend(std::iter::repeat_n('\u{000A}', max_req_line_break_count));
                         max_req_line_break_count = 0;
                     }
                     output.push_str(&s);
@@ -1027,13 +1019,13 @@ fn rendered_text_collection_steps(
                 match parent_node.type_id() {
                     // Any text contained in these elements must be ignored.
                     Some(
-                        LayoutNodeType::Element(LayoutElementType::HTMLCanvasElement)
-                        | LayoutNodeType::Element(LayoutElementType::HTMLImageElement)
-                        | LayoutNodeType::Element(LayoutElementType::HTMLIFrameElement)
-                        | LayoutNodeType::Element(LayoutElementType::HTMLObjectElement)
-                        | LayoutNodeType::Element(LayoutElementType::HTMLInputElement)
-                        | LayoutNodeType::Element(LayoutElementType::HTMLTextAreaElement)
-                        | LayoutNodeType::Element(LayoutElementType::HTMLMediaElement),
+                        LayoutNodeType::Element(LayoutElementType::HTMLCanvasElement) |
+                        LayoutNodeType::Element(LayoutElementType::HTMLImageElement) |
+                        LayoutNodeType::Element(LayoutElementType::HTMLIFrameElement) |
+                        LayoutNodeType::Element(LayoutElementType::HTMLObjectElement) |
+                        LayoutNodeType::Element(LayoutElementType::HTMLInputElement) |
+                        LayoutNodeType::Element(LayoutElementType::HTMLTextAreaElement) |
+                        LayoutNodeType::Element(LayoutElementType::HTMLMediaElement),
                     ) => {
                         return items;
                     },
@@ -1099,8 +1091,8 @@ fn rendered_text_collection_steps(
                         // Even if set to Display::None, Option/OptGroup elements need to
                         // be rendered.
                         Some(
-                            LayoutNodeType::Element(LayoutElementType::HTMLOptGroupElement)
-                            | LayoutNodeType::Element(LayoutElementType::HTMLOptionElement),
+                            LayoutNodeType::Element(LayoutElementType::HTMLOptGroupElement) |
+                            LayoutNodeType::Element(LayoutElementType::HTMLOptionElement),
                         ) => {},
                         _ => {
                             return items;
@@ -1296,8 +1288,8 @@ fn rendered_text_collection_steps(
                 // Option/OptGroup elements should go on separate lines, by treating them like
                 // Block elements we can achieve that.
                 Some(
-                    LayoutNodeType::Element(LayoutElementType::HTMLOptionElement)
-                    | LayoutNodeType::Element(LayoutElementType::HTMLOptGroupElement),
+                    LayoutNodeType::Element(LayoutElementType::HTMLOptionElement) |
+                    LayoutNodeType::Element(LayoutElementType::HTMLOptGroupElement),
                 ) => {
                     surrounding_line_breaks = 1;
                 },
@@ -1318,13 +1310,13 @@ fn rendered_text_collection_steps(
                 // space, since for example <span>asd <input> qwe</span> must
                 // product "asd  qwe" (note the 2 spaces)
                 Some(
-                    LayoutNodeType::Element(LayoutElementType::HTMLCanvasElement)
-                    | LayoutNodeType::Element(LayoutElementType::HTMLImageElement)
-                    | LayoutNodeType::Element(LayoutElementType::HTMLIFrameElement)
-                    | LayoutNodeType::Element(LayoutElementType::HTMLObjectElement)
-                    | LayoutNodeType::Element(LayoutElementType::HTMLInputElement)
-                    | LayoutNodeType::Element(LayoutElementType::HTMLTextAreaElement)
-                    | LayoutNodeType::Element(LayoutElementType::HTMLMediaElement),
+                    LayoutNodeType::Element(LayoutElementType::HTMLCanvasElement) |
+                    LayoutNodeType::Element(LayoutElementType::HTMLImageElement) |
+                    LayoutNodeType::Element(LayoutElementType::HTMLIFrameElement) |
+                    LayoutNodeType::Element(LayoutElementType::HTMLObjectElement) |
+                    LayoutNodeType::Element(LayoutElementType::HTMLInputElement) |
+                    LayoutNodeType::Element(LayoutElementType::HTMLTextAreaElement) |
+                    LayoutNodeType::Element(LayoutElementType::HTMLMediaElement),
                 ) => {
                     if display != Display::Block && state.did_truncate_trailing_white_space {
                         items.push(InnerOrOuterTextItem::Text(Cow::Borrowed(" ")));

@@ -5,6 +5,8 @@
 use std::cmp::Ordering;
 
 use js::context::JSContext;
+use script_bindings::codegen::GenericBindings::RangeBinding::RangeMethods;
+use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
 use script_bindings::inheritance::Castable;
 
 use crate::dom::abstractrange::bp_position;
@@ -68,18 +70,18 @@ impl EquivalentPoint for (DomRoot<Node>, u32) {
         }
         // Step 2. If offset is 0, and node's parent is not null, and node is an inline node,
         // return (node's parent, node's index).
-        if *offset == 0
-            && node.is_inline_node()
-            && let Some(parent) = node.GetParentNode()
+        if *offset == 0 &&
+            node.is_inline_node() &&
+            let Some(parent) = node.GetParentNode()
         {
             return Some((parent, node.index()));
         }
         // Step 3. If node has a child with index offset − 1, and that child's length is not zero,
         // and that child is an inline node, return (that child, that child's length).
-        if *offset > 0
-            && let Some(child) = node.children().nth(*offset as usize - 1)
-            && !child.is_empty()
-            && child.is_inline_node()
+        if *offset > 0 &&
+            let Some(child) = node.children().nth(*offset as usize - 1) &&
+            !child.is_empty() &&
+            child.is_inline_node()
         {
             let len = child.len();
             return Some((child, len));
@@ -104,9 +106,9 @@ impl EquivalentPoint for (DomRoot<Node>, u32) {
 
         // Step 3. If offset is node's length, and node's parent is not null, and node is an inline node,
         // return (node's parent, 1 + node's index).
-        if *offset == len
-            && node.is_inline_node()
-            && let Some(parent) = node.GetParentNode()
+        if *offset == len &&
+            node.is_inline_node() &&
+            let Some(parent) = node.GetParentNode()
         {
             return Some((parent, node.index() + 1));
         }
@@ -117,9 +119,9 @@ impl EquivalentPoint for (DomRoot<Node>, u32) {
 
         // Step 5. If node has a child with index offset, and that child's length is not zero,
         // and that child is an inline node, return (that child, 0).
-        if let Some(child) = node.children().nth(*offset as usize)
-            && !child.is_empty()
-            && child.is_inline_node()
+        if let Some(child) = node.children().nth(*offset as usize) &&
+            !child.is_empty() &&
+            child.is_inline_node()
         {
             return Some((child, 0));
         }
@@ -172,44 +174,34 @@ impl Selection {
         direction: SelectionDeleteDirection,
     ) {
         // Step 1. If the active range is null, abort these steps and do nothing.
-        let Some(active_range) = self.active_range() else {
+        if self.active_range(cx).is_none() {
             return;
         };
 
         // Step 2. Canonicalize whitespace at the active range's start.
-        active_range.start_container().canonicalize_whitespace(
-            cx,
-            active_range.start_offset(),
-            true,
-        );
+        let (start_container, start_offset) = self.start_boundary(cx);
+        start_container.canonicalize_whitespace(cx, start_offset, true);
 
         // Step 3. Canonicalize whitespace at the active range's end.
-        active_range
-            .end_container()
-            .canonicalize_whitespace(cx, active_range.end_offset(), true);
+        let (end_container, end_offset) = self.end_boundary(cx);
+        end_container.canonicalize_whitespace(cx, end_offset, true);
 
         // Step 4. Let (start node, start offset) be the last equivalent point for the active range's start.
-        let (mut start_node, mut start_offset) =
-            (active_range.start_container(), active_range.start_offset()).last_equivalent_point();
+        let (mut start_node, mut start_offset) = self.start_boundary(cx).last_equivalent_point();
 
         // Step 5. Let (end node, end offset) be the first equivalent point for the active range's end.
-        let (mut end_node, mut end_offset) =
-            (active_range.end_container(), active_range.end_offset()).first_equivalent_point();
+        let (mut end_node, mut end_offset) = self.end_boundary(cx).first_equivalent_point();
 
         // Step 6. If (end node, end offset) is not after (start node, start offset):
-        if bp_position(&end_node, end_offset, &start_node, start_offset) != Ordering::Greater {
+        if bp_position(cx.no_gc(), &end_node, end_offset, &start_node, start_offset) !=
+            Ordering::Greater
+        {
             // Step 6.1. If direction is "forward", call collapseToStart() on the context object's selection.
             if direction == SelectionDeleteDirection::Forward {
-                self.collapse_current_range(
-                    &active_range.start_container(),
-                    active_range.start_offset(),
-                );
+                let _ = self.CollapseToStart(cx);
             } else {
                 // Step 6.2. Otherwise, call collapseToEnd() on the context object's selection.
-                self.collapse_current_range(
-                    &active_range.end_container(),
-                    active_range.end_offset(),
-                );
+                let _ = self.CollapseToEnd(cx);
             }
             // Step 6.3. Abort these steps.
             return;
@@ -232,24 +224,24 @@ impl Selection {
         }
 
         // Step 9. Call collapse(start node, start offset) on the context object's selection.
-        self.collapse_current_range(&start_node, start_offset);
+        let _ = self.Collapse(cx, Some(&start_node), start_offset);
 
         // Step 10. Call extend(end node, end offset) on the context object's selection.
-        self.extend_current_range(&end_node, end_offset);
+        let _ = self.Extend(cx, &end_node, end_offset);
 
         // Step 11.
         //
         // This step does not exist in the spec
 
         // Step 12. Let start block be the active range's start node.
-        let mut start_block = active_range.start_container();
+        let mut start_block = self.start_boundary(cx).0;
 
         // Step 13. While start block's parent is in the same editing host and start block is an inline node,
         // set start block to its parent.
         loop {
-            if start_block.is_inline_node()
-                && let Some(parent) = start_block.GetParentNode()
-                && parent.same_editing_host(&start_node)
+            if start_block.is_inline_node() &&
+                let Some(parent) = start_block.GetParentNode() &&
+                parent.same_editing_host(&start_node)
             {
                 start_block = parent;
                 continue;
@@ -260,12 +252,12 @@ impl Selection {
         // Step 14. If start block is neither a block node nor an editing host,
         // or "span" is not an allowed child of start block,
         // or start block is a td or th, set start block to null.
-        let start_block = if (!start_block.is_block_node() && !start_block.is_editing_host())
-            || !is_allowed_child(
+        let start_block = if (!start_block.is_block_node() && !start_block.is_editing_host()) ||
+            !is_allowed_child(
                 NodeOrString::String("span".to_owned()),
-                NodeOrString::Node(start_block.clone()),
-            )
-            || start_block.is::<HTMLTableCellElement>()
+                NodeOrString::from_node(&start_block, cx.no_gc()),
+            ) ||
+            start_block.is::<HTMLTableCellElement>()
         {
             None
         } else {
@@ -273,13 +265,13 @@ impl Selection {
         };
 
         // Step 15. Let end block be the active range's end node.
-        let mut end_block = active_range.end_container();
+        let mut end_block = self.end_boundary(cx).0;
 
         // Step 16. While end block's parent is in the same editing host and end block is an inline node, set end block to its parent.
         loop {
-            if end_block.is_inline_node()
-                && let Some(parent) = end_block.GetParentNode()
-                && parent.same_editing_host(&end_block)
+            if end_block.is_inline_node() &&
+                let Some(parent) = end_block.GetParentNode() &&
+                parent.same_editing_host(&end_block)
             {
                 end_block = parent;
                 continue;
@@ -289,12 +281,12 @@ impl Selection {
 
         // Step 17. If end block is neither a block node nor an editing host, or "span" is not an allowed child of end block,
         // or end block is a td or th, set end block to null.
-        let end_block = if (!end_block.is_block_node() && !end_block.is_editing_host())
-            || !is_allowed_child(
+        let end_block = if (!end_block.is_block_node() && !end_block.is_editing_host()) ||
+            !is_allowed_child(
                 NodeOrString::String("span".to_owned()),
-                NodeOrString::Node(end_block.clone()),
-            )
-            || end_block.is::<HTMLTableCellElement>()
+                NodeOrString::from_node(&end_block, cx.no_gc()),
+            ) ||
+            end_block.is::<HTMLTableCellElement>()
         {
             None
         } else {
@@ -306,16 +298,18 @@ impl Selection {
         // This step does not exist in the spec
 
         // Step 19. Record current states and values, and let overrides be the result.
-        let overrides = active_range.record_current_states_and_values(cx);
+        let overrides = self
+            .expect_active_range(cx)
+            .record_current_states_and_values(cx);
 
         // Step 20.
         //
         // This step does not exist in the spec
 
         // Step 21. If start node and end node are the same, and start node is an editable Text node:
-        if start_node == end_node
-            && start_node.is_editable()
-            && let Some(start_text) = start_node.downcast::<Text>()
+        if start_node == end_node &&
+            start_node.is_editable() &&
+            let Some(start_text) = start_node.downcast::<Text>()
         {
             // Step 21.1. Call deleteData(start offset, end offset − start offset) on start node.
             if start_text
@@ -329,19 +323,18 @@ impl Selection {
             start_node.canonicalize_whitespace(cx, start_offset, false);
             // Step 21.3. If direction is "forward", call collapseToStart() on the context object's selection.
             if direction == SelectionDeleteDirection::Forward {
-                self.collapse_current_range(
-                    &active_range.start_container(),
-                    active_range.start_offset(),
-                );
+                let _ = self.CollapseToStart(cx);
             } else {
                 // Step 21.4. Otherwise, call collapseToEnd() on the context object's selection.
-                self.collapse_current_range(
-                    &active_range.end_container(),
-                    active_range.end_offset(),
-                );
+                let _ = self.CollapseToEnd(cx);
             }
             // Step 21.5. Restore states and values from overrides.
-            active_range.restore_states_and_values(cx, self, context_object, overrides);
+            self.expect_active_range(cx).restore_states_and_values(
+                cx,
+                self,
+                context_object,
+                overrides,
+            );
 
             // Step 21.6. Abort these steps.
             return;
@@ -349,9 +342,9 @@ impl Selection {
 
         // Step 22. If start node is an editable Text node, call deleteData() on it, with start offset as
         // the first argument and (length of start node − start offset) as the second argument.
-        if start_node.is_editable()
-            && let Some(start_text) = start_node.downcast::<Text>()
-            && start_text
+        if start_node.is_editable() &&
+            let Some(start_text) = start_node.downcast::<Text>() &&
+            start_text
                 .upcast::<CharacterData>()
                 .DeleteData(cx, start_offset, start_node.len() - start_offset)
                 .is_err()
@@ -365,10 +358,7 @@ impl Selection {
         // Step 24. For each node contained in the active range, append node to node list if the
         // last member of node list (if any) is not an ancestor of node; node is editable;
         // and node is not a thead, tbody, tfoot, tr, th, or td.
-        let Ok(contained_children) = active_range.contained_children() else {
-            unreachable!("Must always have contained children");
-        };
-        for node in contained_children.contained_children {
+        for node in self.expect_active_range(cx).contained_nodes(cx.no_gc()) {
             // This type is only used to tell the compiler how to handle the type of `node_list.last()`.
             // It is not allowed to add a `& DomRoot<Node>` annotation, as test-tidy disallows that.
             // However, if we omit the type, the compiler doesn't know what it is, since we also
@@ -378,15 +368,15 @@ impl Selection {
             // `RootedVec<DomRoot<Node>>`. The type alias here doesn't upset test-tidy,
             // while also providing the necessary information to the compiler to work.
             type DomRootNode = DomRoot<Node>;
-            if node.is_editable()
-                && !(node.is::<HTMLTableSectionElement>()
-                    || node.is::<HTMLTableRowElement>()
-                    || node.is::<HTMLTableCellElement>())
-                && node_list
+            if node.is_editable() &&
+                !(node.is::<HTMLTableSectionElement>() ||
+                    node.is::<HTMLTableRowElement>() ||
+                    node.is::<HTMLTableCellElement>()) &&
+                node_list
                     .last()
                     .is_none_or(|last: &DomRootNode| !last.is_ancestor_of(&node))
             {
-                node_list.push(node);
+                node_list.push(node.as_rooted());
             }
         }
 
@@ -413,8 +403,8 @@ impl Selection {
             // Step 25.4. If strip wrappers is true or parent is not an inclusive ancestor of start node,
             // while parent is an editable inline node with length 0, let grandparent be the parent of parent,
             // then remove parent from grandparent, then set parent to grandparent.
-            if strip_wrappers == SelectionDeletionStripWrappers::Strip
-                || !parent.is_inclusive_ancestor_of(&start_node)
+            if strip_wrappers == SelectionDeletionStripWrappers::Strip ||
+                !parent.is_inclusive_ancestor_of(&start_node)
             {
                 let mut parent = parent;
                 loop {
@@ -432,9 +422,9 @@ impl Selection {
         }
 
         // Step 26. If end node is an editable Text node, call deleteData(0, end offset) on it.
-        if end_node.is_editable()
-            && let Some(end_text) = end_node.downcast::<Text>()
-            && end_text
+        if end_node.is_editable() &&
+            let Some(end_text) = end_node.downcast::<Text>() &&
+            end_text
                 .upcast::<CharacterData>()
                 .DeleteData(cx, 0, end_offset)
                 .is_err()
@@ -443,25 +433,21 @@ impl Selection {
         }
 
         // Step 27. Canonicalize whitespace at the active range's start, with fix collapsed space false.
-        active_range.start_container().canonicalize_whitespace(
-            cx,
-            active_range.start_offset(),
-            false,
-        );
+        let (start_container, start_offset) = self.start_boundary(cx);
+        start_container.canonicalize_whitespace(cx, start_offset, false);
 
         // Step 28. Canonicalize whitespace at the active range's end, with fix collapsed space false.
-        active_range
-            .end_container()
-            .canonicalize_whitespace(cx, active_range.end_offset(), false);
+        let (end_container, end_offset) = self.end_boundary(cx);
+        end_container.canonicalize_whitespace(cx, end_offset, false);
 
-        // Step 29.
+        // Step 29
         //
         // This step does not exist in the spec
 
         // Step 30. If block merging is false, or start block or end block is null, or start block is not
         // in the same editing host as end block, or start block and end block are the same:
-        if block_merging == SelectionDeletionBlockMerging::Skip
-            || start_block.as_ref().zip(end_block.as_ref()).is_none_or(
+        if block_merging == SelectionDeletionBlockMerging::Skip ||
+            start_block.as_ref().zip(end_block.as_ref()).is_none_or(
                 |(start_block, end_block)| {
                     start_block == end_block || !start_block.same_editing_host(end_block)
                 },
@@ -469,19 +455,18 @@ impl Selection {
         {
             // Step 30.1. If direction is "forward", call collapseToStart() on the context object's selection.
             if direction == SelectionDeleteDirection::Forward {
-                self.collapse_current_range(
-                    &active_range.start_container(),
-                    active_range.start_offset(),
-                );
+                let _ = self.CollapseToStart(cx);
             } else {
                 // Step 30.2. Otherwise, call collapseToEnd() on the context object's selection.
-                self.collapse_current_range(
-                    &active_range.end_container(),
-                    active_range.end_offset(),
-                );
+                let _ = self.CollapseToEnd(cx);
             }
             // Step 30.3. Restore states and values from overrides.
-            active_range.restore_states_and_values(cx, self, context_object, overrides);
+            self.expect_active_range(cx).restore_states_and_values(
+                cx,
+                self,
+                context_object,
+                overrides,
+            );
 
             // Step 30.4. Abort these steps.
             return;
@@ -519,17 +504,17 @@ impl Selection {
             }
             // Step 32.3. Call collapse() on the context object's selection,
             // with first argument start block and second argument the index of reference node.
-            self.collapse_current_range(&start_block, reference_node.index());
+            let _ = self.Collapse(cx, Some(&start_block), reference_node.index());
             // Step 32.4. If end block has no children:
             if end_block.children_count() == 0 {
                 let mut end_block = end_block;
                 // Step 32.4.1. While end block is editable and is the only child of its parent and is not a child of start block,
                 // let parent equal end block, then remove end block from parent, then set end block to parent.
                 loop {
-                    if end_block.is_editable()
-                        && start_block.children().all(|child| child != end_block)
-                        && let Some(parent) = end_block.GetParentNode()
-                        && parent.children_count() == 1
+                    if end_block.is_editable() &&
+                        start_block.children().all(|child| child != end_block) &&
+                        let Some(parent) = end_block.GetParentNode() &&
+                        parent.children_count() == 1
                     {
                         assert!(end_block.has_parent());
                         end_block.remove_self(cx);
@@ -541,13 +526,13 @@ impl Selection {
                 // Step 32.4.2. If end block is editable and is not an inline node,
                 // and its previousSibling and nextSibling are both inline nodes,
                 // call createElement("br") on the context object and insert it into end block's parent immediately after end block.
-                if end_block.is_editable()
-                    && !end_block.is_inline_node()
-                    && end_block
+                if end_block.is_editable() &&
+                    !end_block.is_inline_node() &&
+                    end_block
                         .GetPreviousSibling()
-                        .is_some_and(|previous| previous.is_inline_node())
-                    && let Some(next_of_end_block) = end_block.GetNextSibling()
-                    && next_of_end_block.is_inline_node()
+                        .is_some_and(|previous| previous.is_inline_node()) &&
+                    let Some(next_of_end_block) = end_block.GetNextSibling() &&
+                    next_of_end_block.is_inline_node()
                 {
                     let br = context_object.create_element(cx, "br");
                     let parent = end_block
@@ -566,7 +551,12 @@ impl Selection {
                     end_block.remove_self(cx);
                 }
                 // Step 32.4.4. Restore states and values from overrides.
-                active_range.restore_states_and_values(cx, self, context_object, overrides);
+                self.expect_active_range(cx).restore_states_and_values(
+                    cx,
+                    self,
+                    context_object,
+                    overrides,
+                );
 
                 // Step 32.4.5. Abort these steps.
                 return;
@@ -578,7 +568,12 @@ impl Selection {
             // Step 32.5. If end block's firstChild is not an inline node,
             // restore states and values from record, then abort these steps.
             if !first_child.is_inline_node() {
-                active_range.restore_states_and_values(cx, self, context_object, overrides);
+                self.expect_active_range(cx).restore_states_and_values(
+                    cx,
+                    self,
+                    context_object,
+                    overrides,
+                );
                 return;
             }
             // Step 32.6. Let children be a list of nodes, initially empty.
@@ -619,10 +614,10 @@ impl Selection {
             }
             // Step 32.11. If children's first member's previousSibling is an editable br,
             // remove that br from its parent.
-            if let Some(first) = children.first()
-                && let Some(previous_of_first) = first.GetPreviousSibling()
-                && previous_of_first.is_editable()
-                && previous_of_first.is::<HTMLBRElement>()
+            if let Some(first) = children.first() &&
+                let Some(previous_of_first) = first.GetPreviousSibling() &&
+                previous_of_first.is_editable() &&
+                previous_of_first.is::<HTMLBRElement>()
             {
                 assert!(previous_of_first.has_parent());
                 previous_of_first.remove_self(cx);
@@ -633,13 +628,13 @@ impl Selection {
         } else if end_block.is_ancestor_of(&start_block) {
             // Step 33.1. Call collapse() on the context object's selection,
             // with first argument start block and second argument start block's length.
-            self.collapse_current_range(&start_block, start_block.len());
+            let _ = self.Collapse(cx, Some(&start_block), start_block.len());
             // Step 33.2. Let reference node be start block.
             let mut reference_node = start_block.clone();
             // Step 33.3. While reference node is not a child of end block, set reference node to its parent.
             loop {
-                if end_block.children().all(|child| child != reference_node)
-                    && let Some(parent) = reference_node.GetParentNode()
+                if end_block.children().all(|child| child != reference_node) &&
+                    let Some(parent) = reference_node.GetParentNode()
                 {
                     reference_node = parent;
                     continue;
@@ -650,9 +645,9 @@ impl Selection {
             // remove start block's lastChild from it.
             if reference_node
                 .GetNextSibling()
-                .is_some_and(|next| next.is_inline_node())
-                && let Some(last) = start_block.children().last()
-                && last.is::<HTMLBRElement>()
+                .is_some_and(|next| next.is_inline_node()) &&
+                let Some(last) = start_block.children().last() &&
+                last.is::<HTMLBRElement>()
             {
                 assert!(last.has_parent());
                 last.remove_self(cx);
@@ -661,8 +656,8 @@ impl Selection {
             rooted_vec!(let mut nodes_to_move);
             // Step 33.6. If reference node's nextSibling is neither null nor a block node,
             // append it to nodes to move.
-            if let Some(next) = reference_node.GetNextSibling()
-                && !next.is_block_node()
+            if let Some(next) = reference_node.GetNextSibling() &&
+                !next.is_block_node()
             {
                 nodes_to_move.push(next);
             }
@@ -670,10 +665,10 @@ impl Selection {
             // and its last member's nextSibling is neither null nor a block node,
             // append its last member's nextSibling to nodes to move.
             loop {
-                if let Some(last) = nodes_to_move.last()
-                    && !last.is::<HTMLBRElement>()
-                    && let Some(next_of_last) = last.GetNextSibling()
-                    && !next_of_last.is_block_node()
+                if let Some(last) = nodes_to_move.last() &&
+                    !last.is::<HTMLBRElement>() &&
+                    let Some(next_of_last) = last.GetNextSibling() &&
+                    !next_of_last.is_block_node()
                 {
                     nodes_to_move.push(next_of_last);
                     continue;
@@ -694,15 +689,15 @@ impl Selection {
         } else {
             // Step 34.1. Call collapse() on the context object's selection,
             // with first argument start block and second argument start block's length.
-            self.collapse_current_range(&start_block, start_block.len());
+            let _ = self.Collapse(cx, Some(&start_block), start_block.len());
             // Step 34.2. If end block's firstChild is an inline node and start block's lastChild is a br,
             // remove start block's lastChild from it.
             if end_block
                 .children()
                 .nth(0)
-                .is_some_and(|next| next.is_inline_node())
-                && let Some(last) = start_block.children().last()
-                && last.is::<HTMLBRElement>()
+                .is_some_and(|next| next.is_inline_node()) &&
+                let Some(last) = start_block.children().last() &&
+                last.is::<HTMLBRElement>()
             {
                 assert!(last.has_parent());
                 last.remove_self(cx);
@@ -726,8 +721,8 @@ impl Selection {
             // then set end block to parent.
             let mut end_block = end_block;
             loop {
-                if end_block.children_count() == 0
-                    && let Some(parent) = end_block.GetParentNode()
+                if end_block.children_count() == 0 &&
+                    let Some(parent) = end_block.GetParentNode()
                 {
                     assert!(end_block.has_parent());
                     end_block.remove_self(cx);
@@ -768,7 +763,8 @@ impl Selection {
         start_block.remove_extraneous_line_breaks_at_the_end_of(cx);
 
         // Step 41. Restore states and values from overrides.
-        active_range.restore_states_and_values(cx, self, context_object, overrides);
+        self.expect_active_range(cx)
+            .restore_states_and_values(cx, self, context_object, overrides);
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#set-the-selection%27s-value>
@@ -779,16 +775,13 @@ impl Selection {
         command: CommandName,
         context_object: &Document,
     ) {
-        let active_range = self
-            .active_range()
-            .expect("Must always have an active range");
-
         // Step 1. Let command be the current command.
         //
         // Passed as argument
 
         // Step 2. If there is no formattable node effectively contained in the active range:
-        if active_range
+        if self
+            .expect_active_range(cx)
             .first_formattable_contained_node(cx.no_gc())
             .is_none()
         {
@@ -821,55 +814,57 @@ impl Selection {
         // call splitText() on the active range's start node,
         // with argument equal to the active range's start offset.
         // Then set the active range's start node to the result, and its start offset to zero.
-        let start_node = active_range.start_container();
-        let start_offset = active_range.start_offset();
-        if start_node.is_editable()
-            && start_offset != 0
-            && start_offset != start_node.len()
-            && let Some(start_text) = start_node.downcast::<Text>()
+        let (start_node, start_offset) = self.start_boundary(cx);
+        if start_node.is_editable() &&
+            start_offset != 0 &&
+            start_offset != start_node.len() &&
+            let Some(start_text) = start_node.downcast::<Text>()
         {
             let Ok(start_text) = start_text.SplitText(cx, start_offset) else {
                 unreachable!("Must always be able to split");
             };
-            active_range.set_start(start_text.upcast(), 0);
+            let _ = self
+                .expect_active_range(cx)
+                .SetStart(cx.no_gc(), start_text.upcast(), 0);
         }
         // Step 4. If the active range's end node is an editable Text node,
         // and its end offset is neither zero nor its end node's length,
         // call splitText() on the active range's end node,
         // with argument equal to the active range's end offset.
-        let end_node = active_range.end_container();
-        let end_offset = active_range.end_offset();
-        if end_node.is_editable()
-            && end_offset != 0
-            && end_offset != end_node.len()
-            && let Some(end_text) = end_node.downcast::<Text>()
-            && end_text.SplitText(cx, end_offset).is_err()
+        let (end_node, end_offset) = self.end_boundary(cx);
+        if end_node.is_editable() &&
+            end_offset != 0 &&
+            end_offset != end_node.len() &&
+            let Some(end_text) = end_node.downcast::<Text>() &&
+            end_text.SplitText(cx, end_offset).is_err()
         {
             unreachable!("Must always be able to split");
         };
         // Step 5. Let element list be all editable Elements effectively contained in the active range.
         // Step 6. For each element in element list, clear the value of element.
-        active_range.for_each_effectively_contained_child(|child| {
-            if child.is_editable()
-                && let Some(element_child) = child.downcast::<HTMLElement>()
-            {
-                element_child.clear_the_value(cx, &command);
-            }
-        });
+        self.expect_active_range(cx)
+            .for_each_effectively_contained_child(cx, |cx, child| {
+                if child.is_editable() &&
+                    let Some(element_child) = child.downcast::<HTMLElement>()
+                {
+                    element_child.clear_the_value(cx, &command);
+                }
+            });
         // Step 7. Let node list be all editable nodes effectively contained in the active range.
         // Step 8. For each node in node list:
-        active_range.for_each_effectively_contained_child(|child| {
-            if child.is_editable() {
-                // Step 8.1. Push down values on node.
-                child.push_down_values(cx, &command, new_value.clone());
-                // Step 8.2. If node is an allowed child of "span", force the value of node.
-                if is_allowed_child(
-                    NodeOrString::Node(DomRoot::from_ref(child)),
-                    NodeOrString::String("span".to_owned()),
-                ) {
-                    child.force_the_value(cx, &command, new_value.as_ref());
+        self.expect_active_range(cx)
+            .for_each_effectively_contained_child(cx, |cx, child| {
+                if child.is_editable() {
+                    // Step 8.1. Push down values on node.
+                    child.push_down_values(cx, &command, new_value.clone());
+                    // Step 8.2. If node is an allowed child of "span", force the value of node.
+                    if is_allowed_child(
+                        NodeOrString::from_node(child, cx.no_gc()),
+                        NodeOrString::String("span".to_owned()),
+                    ) {
+                        child.force_the_value(cx, &command, new_value.as_ref());
+                    }
                 }
-            }
-        });
+            });
     }
 }

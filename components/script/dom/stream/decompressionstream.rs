@@ -14,6 +14,8 @@ use js::jsapi::JSObject;
 use js::jsval::UndefinedValue;
 use js::rust::{HandleObject as SafeHandleObject, HandleValue as SafeHandleValue};
 use js::typedarray::Uint8;
+#[cfg(feature = "brotli-compression-stream")]
+use malloc_size_of::MallocShallowSizeOf;
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 
@@ -157,7 +159,7 @@ pub(crate) fn decompress_and_enqueue_a_chunk(
     let array = create_buffer_source::<Uint8>(cx, &buffer, js_object.handle_mut())
         .map_err(|_| Error::Type(c"Cannot convert byte sequence to Uint8Array".to_owned()))?;
     rooted!(&in(cx) let mut rval = UndefinedValue());
-    array.safe_to_jsval(cx, rval.handle_mut());
+    array.to_jsval(cx, rval.handle_mut());
     controller.enqueue(cx, global, rval.handle())?;
 
     // Step 6. If the end of the compressed input has been reached, and ds’s context has not fully
@@ -197,7 +199,7 @@ pub(crate) fn decompress_flush_and_enqueue(
         let array = create_buffer_source::<Uint8>(cx, &buffer, js_object.handle_mut())
             .map_err(|_| Error::Type(c"Cannot convert byte sequence to Uint8Array".to_owned()))?;
         rooted!(&in(cx) let mut rval = UndefinedValue());
-        array.safe_to_jsval(cx, rval.handle_mut());
+        array.to_jsval(cx, rval.handle_mut());
         controller.enqueue(cx, global, rval.handle())?;
     }
 
@@ -230,11 +232,10 @@ enum Decoder {
 }
 
 impl MallocSizeOf for Decoder {
-    #[cfg_attr(feature = "brotli-compression-stream", expect(unsafe_code))]
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         match self {
             #[cfg(feature = "brotli-compression-stream")]
-            Decoder::Brotli(decoder) => unsafe { ops.malloc_size_of(&**decoder) },
+            Decoder::Brotli(decoder) => decoder.shallow_size_of(ops),
             Decoder::Deflate(decoder) => decoder.size_of(ops),
             Decoder::DeflateRaw(decoder) => decoder.size_of(ops),
             Decoder::Gzip(decoder) => decoder.size_of(ops),

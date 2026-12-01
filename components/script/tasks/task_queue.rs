@@ -15,7 +15,7 @@ use servo_base::id::PipelineId;
 use strum::VariantArray;
 
 use crate::dom::worker::TrustedWorkerAddress;
-use crate::script_runtime::ScriptThreadEventCategory;
+use crate::runtime::script_runtime::ScriptThreadEventCategory;
 use crate::tasks::task::TaskBox;
 use crate::tasks::task_source::TaskSourceName;
 
@@ -66,6 +66,13 @@ impl<T: QueuedTaskConversion> TaskQueue<T> {
             throttled: Default::default(),
             inactive: Default::default(),
         }
+    }
+
+    /// Remove any tasks for an exiting pipeline. This only clears tasks that
+    /// were stored from a previously inactive pipeline, as others will be drained
+    /// the next time the queue is processed.
+    pub(crate) fn remove_tasks_for_exiting_pipeline(&self, pipeline_id: &PipelineId) {
+        self.inactive.borrow_mut().remove(pipeline_id);
     }
 
     /// Release previously held-back tasks for documents that are now fully-active.

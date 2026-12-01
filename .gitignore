@@ -98,3 +98,5 @@ justfile
 # Local build logs
 build-x64.log
 
+# devcontainer
+devcontainer-lock.json

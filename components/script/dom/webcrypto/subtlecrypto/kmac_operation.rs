@@ -16,7 +16,7 @@ use crate::dom::bindings::codegen::Bindings::SubtleCryptoBinding::{JsonWebKey, K
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
-use crate::dom::cryptokey::{CryptoKey, Handle, KeyUsageVecHelper};
+use crate::dom::cryptokey::{CryptoKey, Handle, KeyUsageSliceHelper};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::subtlecrypto::{
     CryptoAlgorithm, ExportedKey, JsonWebKeyExt, JwkStringField, KeyAlgorithmAndDerivatives,
@@ -158,14 +158,7 @@ pub(crate) fn generate_key(
 ) -> Result<DomRoot<CryptoKey>, Error> {
     // Step 1. If usages contains an entry which is not "sign" or "verify", then throw a
     // SyntaxError.
-    if usages
-        .iter()
-        .any(|usage| !matches!(usage, KeyUsage::Sign | KeyUsage::Verify))
-    {
-        return Err(Error::Syntax(Some(
-            "Usages contains an entry which is not \"sign\" or \"verify\"".into(),
-        )));
-    }
+    usages.ensure_only_contain_entries_from(&[KeyUsage::Sign, KeyUsage::Verify])?;
 
     // Step 2.
     // If the length member of normalizedAlgorithm is present:
@@ -246,14 +239,7 @@ pub(crate) fn import_key(
 
     // Step 2. If usages contains an entry which is not "sign" or "verify", then throw a
     // SyntaxError.
-    if usages
-        .iter()
-        .any(|usage| !matches!(usage, KeyUsage::Sign | KeyUsage::Verify))
-    {
-        return Err(Error::Syntax(Some(
-            "Usages contains an entry which is not \"sign\" or \"verify\"".into(),
-        )));
-    }
+    usages.ensure_only_contain_entries_from(&[KeyUsage::Sign, KeyUsage::Verify])?;
 
     // Step 3.
     let mut data: Zeroizing<Vec<u8>>;
@@ -425,7 +411,7 @@ pub(crate) fn export_key(format: KeyFormat, key: &CryptoKey) -> Result<ExportedK
             let mut jwk = JsonWebKey::default();
 
             // Step 4.2. Set the kty attribute of jwk to the string "oct".
-            jwk.kty = Some(DOMString::from("oct"));
+            jwk.kty = Some(DOMString::from_static("oct"));
 
             // Step 4.3. Set the k attribute of jwk to be a string containing data, encoded
             // according to Section 6.4 of JSON Web Algorithms [JWA].
@@ -443,10 +429,10 @@ pub(crate) fn export_key(format: KeyFormat, key: &CryptoKey) -> Result<ExportedK
             // If the name member of keyAlgorithm is "KMAC256":
             //     Set the alg attribute of jwk to the string "K256".
             if key_algorithm.name == CryptoAlgorithm::Kmac128 {
-                jwk.alg = Some(DOMString::from("K128"));
+                jwk.alg = Some(DOMString::from_static("K128"));
             }
             if key_algorithm.name == CryptoAlgorithm::Kmac256 {
-                jwk.alg = Some(DOMString::from("K256"));
+                jwk.alg = Some(DOMString::from_static("K256"));
             }
 
             // Step 4.6. Set the key_ops attribute of jwk to equal the usages attribute of key.

@@ -56,7 +56,7 @@ impl WheelEvent {
         reflect_dom_object_with_proto(cx, Box::new(WheelEvent::new_inherited()), window, proto)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         cx: &mut JSContext,
         window: &Window,
@@ -102,7 +102,7 @@ impl WheelEvent {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn new_with_proto(
         cx: &mut JSContext,
         window: &Window,
@@ -149,7 +149,7 @@ impl WheelEvent {
         ev
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn intitialize_wheel_event(
         &self,
         event_type: Atom,
@@ -188,7 +188,6 @@ impl WheelEvent {
             buttons,
             related_target,
             point_in_target,
-            None,
         );
         self.delta_x.set(delta_x);
         self.delta_y.set(delta_y);
