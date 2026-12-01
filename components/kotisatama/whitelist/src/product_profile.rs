@@ -21,6 +21,10 @@ pub enum ProductProfile {
     Lapsi,
     /// Senior — Satama by default; Avomeri off until enabled by carer (future setting).
     Seniori,
+    /// Työnantaja — workplace browser: Satama only, local user edits off,
+    /// allowed sites come from employer admin file (`employer-whitelist.json`).
+    /// — 雇主模式：仅Satama，用户自助关闭，站点来自雇主管理文件。
+    Tyonantaja,
 }
 
 impl ProductProfile {
@@ -38,6 +42,7 @@ impl ProductProfile {
             Self::Hopeakettu => Some(Profile::Hopeakettu),
             Self::Lapsi => Some(Profile::Lapsi),
             Self::Seniori => None,
+            Self::Tyonantaja => None,
         }
     }
 
@@ -50,6 +55,9 @@ impl ProductProfile {
                     "lapsi" | "junior" => Self::Lapsi,
                     "seniori" | "senior" => Self::Seniori,
                     "hopeakettu" => Self::Hopeakettu,
+                    "tyonantaja" | "työnantaja" | "tyopaikka" | "työpaikka" | "employer" | "work" => {
+                        Self::Tyonantaja
+                    },
                     "normaali" | "normi" | "free" | "adult" => Self::Normaali,
                     other => {
                         log::warn!(
@@ -70,12 +78,19 @@ impl ProductProfile {
             Self::Hopeakettu => profile::avomeri_effectively_enabled(),
             Self::Seniori => seniori_avomeri_enabled(),
             Self::Lapsi => false,
+            Self::Tyonantaja => false,
         }
     }
 
     /// Whether the user may add domains to the local overlay (`servo:whitelist/add`).
     pub fn can_add_user_domain(self) -> bool {
         matches!(self, Self::Normaali | Self::Hopeakettu)
+    }
+
+    /// Whether the local admin file may be edited via `servo:tyonantaja/*`.
+    /// MVP: tiedosto-oikeudet ovat auth; myöhemmin Ed25519 + `employer_id`.
+    pub fn can_edit_employer_list(self) -> bool {
+        matches!(self, Self::Normaali | Self::Tyonantaja)
     }
 
     /// Curated whitelist tag filter for this product profile.
@@ -85,6 +100,7 @@ impl ProductProfile {
             Self::Hopeakettu => WhitelistProfile::Tagged("hopeakettu".into()),
             Self::Lapsi => WhitelistProfile::Tagged("lapsi".into()),
             Self::Seniori => WhitelistProfile::Tagged("seniori".into()),
+            Self::Tyonantaja => WhitelistProfile::Tagged("tyonantaja".into()),
         }
     }
 }
@@ -157,5 +173,17 @@ mod tests {
         unsafe {
             std::env::remove_var("KOTISATAMA_SENIORI_AVOMERI");
         }
+    }
+
+    #[test]
+    fn tyonantaja_blocks_avomeri_and_user_edits_but_allows_employer_edits() {
+        let profile = ProductProfile::Tyonantaja;
+        assert!(!profile.can_enter_avomeri());
+        assert!(!profile.can_add_user_domain());
+        assert!(profile.can_edit_employer_list());
+        assert_eq!(
+            profile.whitelist_profile(),
+            WhitelistProfile::Tagged("tyonantaja".into())
+        );
     }
 }

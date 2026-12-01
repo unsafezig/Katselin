@@ -1,0 +1,17 @@
+{
+  "version": "1.0",
+  "updated": "2026-12-01",
+  "description": "Työnantajan paikallinen admin-lista (MVP). Kopioi nimelle employer-whitelist.json ja aseta KOTISATAMA_EMPLOYER_WHITELIST_PATH tai laita index-data/employer-whitelist.json. Formaatti sama kuin whitelist.json.",
+  "domains": [
+    {
+      "domain": "intra.esimerkki.fi",
+      "label": "Firman intra",
+      "type": "white"
+    },
+    {
+      "domain": "tyoterveys.fi",
+      "label": "Työterveys",
+      "type": "white"
+    }
+  ]
+}

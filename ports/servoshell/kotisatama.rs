@@ -567,7 +567,22 @@ pub fn resolve_address_alias(input: &str) -> Option<Url> {
         }
     }
 
-    // 2) Käyttäjän overlay
+    // 2) Työnantajan admin-lista (paikallinen tiedosto)
+    for entry in kotisatama_whitelist::employer_entries() {
+        let label_matches = entry
+            .label
+            .as_deref()
+            .map(|label| label.trim().eq_ignore_ascii_case(&query))
+            .unwrap_or(false);
+        let domain_alias = entry.domain.split('.').next().unwrap_or_default();
+        if label_matches || domain_alias.eq_ignore_ascii_case(&query) {
+            if let Some(url) = entry.navigation_url() {
+                return Some(url);
+            }
+        }
+    }
+
+    // 3) Käyttäjän overlay
     for entry in kotisatama_whitelist::user_entries() {
         let label_matches = entry
             .label

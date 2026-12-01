@@ -6,6 +6,7 @@
 
 mod document;
 mod domain;
+mod employer;
 mod product_profile;
 mod profile;
 mod resolve;
@@ -16,6 +17,7 @@ pub use document::{
     CategoryMeta, TypeMeta, WhitelistDocument, WhitelistEntry, WhitelistProfile,
 };
 pub use domain::{host_matches_domain, normalize_domain};
+pub use employer::{EmployerWhitelist, employer_whitelist_candidates, employer_whitelist_path};
 pub use product_profile::{ProductProfile, effective_whitelist_profile};
 pub use profile::{
     EmojiAuthResult, Profile, ProfileState, avomeri_effectively_enabled, current_profile,
@@ -27,8 +29,9 @@ pub use resolve::{
     curated_whitelist_candidates, curated_whitelist_candidates_for_profile, init_with_fallback,
 };
 pub use state::{
-    EffectiveWhitelist, add_user_domain, curated_document, init, init_empty,
-    is_navigation_allowed, lookup_curated_entry, reload_for_profile, remove_user_domain,
+    EffectiveWhitelist, add_employer_domain, add_user_domain, curated_document,
+    employer_entries, employer_source, init, init_empty, is_navigation_allowed,
+    lookup_curated_entry, reload_for_profile, remove_employer_domain, remove_user_domain,
     user_entries,
 };
 pub use user::{UserWhitelist, UserWhitelistEntry, user_whitelist_path};
@@ -203,6 +206,25 @@ mod tests {
         let whitelist = whitelist_with(&[]);
         let url = avomeri_gateway_url("test");
         assert!(is_allowed(&url, &whitelist));
+    }
+
+    #[test]
+    fn employer_overlay_allows_extra_domain() {
+        // KOTISATAMA-PATCH: työnantajan admin-lista (base ∪ employer ∪ user) — 雇主管理名单三层合并。
+        use crate::employer::EmployerWhitelist;
+        let base = WhitelistDocument::from_json_str(r#"{"domains":["kela.fi"]}"#).unwrap();
+        let mut employer = EmployerWhitelist::empty();
+        employer.add_domain("firma.fi", None).unwrap();
+        let user = UserWhitelist::default();
+        let effective = EffectiveWhitelist::new_with_employer(
+            base,
+            employer,
+            user,
+            WhitelistProfile::Free,
+        );
+        assert!(effective.is_host_allowed("www.firma.fi"));
+        assert!(effective.is_host_allowed("www.kela.fi"));
+        assert!(!effective.is_host_allowed("blocked.test"));
     }
 
     #[test]

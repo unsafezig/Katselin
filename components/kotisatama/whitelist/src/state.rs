@@ -12,6 +12,7 @@ use url::Url;
 use crate::WhitelistError;
 use crate::document::{WhitelistDocument, WhitelistEntry, WhitelistProfile};
 use crate::domain::host_matches_domain;
+use crate::employer::{EmployerWhitelist, employer_whitelist_candidates, employer_whitelist_path};
 use crate::user::{UserWhitelist, UserWhitelistEntry, user_whitelist_path};
 
 /// Merged whitelist used for navigation checks.
@@ -20,16 +21,29 @@ pub struct EffectiveWhitelist {
     profile: WhitelistProfile,
     base: WhitelistDocument,
     base_hosts: Vec<String>,
+    employer: EmployerWhitelist,
     user: UserWhitelist,
 }
 
 impl EffectiveWhitelist {
     pub fn new(base: WhitelistDocument, user: UserWhitelist, profile: WhitelistProfile) -> Self {
+        let employer =
+            EmployerWhitelist::load_from_candidates(&employer_whitelist_candidates());
+        Self::new_with_employer(base, employer, user, profile)
+    }
+
+    pub fn new_with_employer(
+        base: WhitelistDocument,
+        employer: EmployerWhitelist,
+        user: UserWhitelist,
+        profile: WhitelistProfile,
+    ) -> Self {
         let base_hosts = base.domain_hosts_for_profile(&profile);
         Self {
             profile: profile.clone(),
             base,
             base_hosts,
+            employer,
             user,
         }
     }
@@ -57,10 +71,20 @@ impl EffectiveWhitelist {
         &self.user.domains
     }
 
+    pub fn employer_entries(&self) -> &[WhitelistEntry] {
+        &self.employer.document().domains
+    }
+
+    pub fn employer_source(&self) -> Option<&Path> {
+        self.employer.source()
+    }
+
     pub fn is_host_allowed(&self, host: &str) -> bool {
         let host = host.to_ascii_lowercase();
+        // KOTISATAMA-PATCH: työnantajan admin-lista (base ∪ employer ∪ user) — 雇主管理名单（基础∪雇主∪用户）。
         self.base_hosts
             .iter()
+            .chain(self.employer.domain_hosts().iter())
             .chain(self.user.domain_hosts().iter())
             .any(|domain| host_matches_domain(&host, domain))
     }
@@ -70,6 +94,8 @@ impl EffectiveWhitelist {
         domain: &str,
         label: Option<String>,
     ) -> Result<bool, WhitelistError> {
+        // KOTISATAMA-PATCH: työnantajan domainia ei voi ohittaa käyttäjälistalla — 雇主域名不能被用户列表覆盖。
+        // (Sallitaan lisäys, mutta navigointi oli jo sallittu employer-tasolla.)
         let added = self.user.add_domain(domain, label)?;
         if added {
             self.user.save_to_path(&user_whitelist_path())?;
@@ -84,6 +110,27 @@ impl EffectiveWhitelist {
         }
         Ok(removed)
     }
+
+    pub fn add_employer_domain(
+        &mut self,
+        domain: &str,
+        label: Option<String>,
+    ) -> Result<bool, WhitelistError> {
+        // KOTISATAMA-PATCH: työnantajan admin-lisäys paikalliseen tiedostoon — 雇主管理员添加到本地文件。
+        let added = self.employer.add_domain(domain, label)?;
+        if added {
+            self.employer.save_to_path(&employer_whitelist_path())?;
+        }
+        Ok(added)
+    }
+
+    pub fn remove_employer_domain(&mut self, domain: &str) -> Result<bool, WhitelistError> {
+        let removed = self.employer.remove_domain(domain)?;
+        if removed {
+            self.employer.save_to_path(&employer_whitelist_path())?;
+        }
+        Ok(removed)
+    }
 }
 
 static EFFECTIVE: OnceLock<Mutex<EffectiveWhitelist>> = OnceLock::new();
@@ -91,8 +138,10 @@ static EFFECTIVE: OnceLock<Mutex<EffectiveWhitelist>> = OnceLock::new();
     /// Initialize runtime whitelist from curated base path and local user overlay.
     pub fn init(base_path: &Path, profile: WhitelistProfile) -> Result<(), WhitelistError> {
         let base = WhitelistDocument::load_from_path(base_path)?;
+        let employer =
+            EmployerWhitelist::load_from_candidates(&employer_whitelist_candidates());
         let user = UserWhitelist::load_from_path(&user_whitelist_path())?;
-        let effective = EffectiveWhitelist::new(base, user, profile);
+        let effective = EffectiveWhitelist::new_with_employer(base, employer, user, profile);
         let _ = EFFECTIVE.set(Mutex::new(effective));
         Ok(())
     }
@@ -115,8 +164,10 @@ static EFFECTIVE: OnceLock<Mutex<EffectiveWhitelist>> = OnceLock::new();
         .ok_or(WhitelistError::NoBaseListFound)?;
 
         let base = WhitelistDocument::load_from_path(&base_path)?;
+        let employer =
+            EmployerWhitelist::load_from_candidates(&employer_whitelist_candidates());
         let user = UserWhitelist::load_from_path(&user_whitelist_path())?;
-        let effective = EffectiveWhitelist::new(base, user, profile);
+        let effective = EffectiveWhitelist::new_with_employer(base, employer, user, profile);
         if let Some(guard) = EFFECTIVE.get() {
             if let Ok(mut existing) = guard.lock() {
                 *existing = effective;
@@ -142,8 +193,9 @@ pub fn init_empty(profile: WhitelistProfile) -> Result<(), WhitelistError> {
         types: Vec::new(),
         domains: Vec::new(),
     };
+    let employer = EmployerWhitelist::load_from_candidates(&employer_whitelist_candidates());
     let user = UserWhitelist::load_from_path(&user_whitelist_path())?;
-    let effective = EffectiveWhitelist::new(base, user, profile);
+    let effective = EffectiveWhitelist::new_with_employer(base, employer, user, profile);
     let _ = EFFECTIVE.set(Mutex::new(effective));
     Ok(())
 }
@@ -191,6 +243,16 @@ pub fn user_entries() -> Vec<UserWhitelistEntry> {
     with_effective(|effective| effective.user_entries().to_vec()).unwrap_or_default()
 }
 
+/// Työnantajan admin-merkinnät UI:lle (`servo:tyonantaja/list`).
+pub fn employer_entries() -> Vec<WhitelistEntry> {
+    with_effective(|effective| effective.employer_entries().to_vec()).unwrap_or_default()
+}
+
+/// Työnantajalistan lähdepolku (diagnostiikka / Lokikirja).
+pub fn employer_source() -> Option<PathBuf> {
+    with_effective(|effective| effective.employer_source().map(Path::to_path_buf)).unwrap_or(None)
+}
+
 /// Curated whitelist entry for `host` (search UI metadata lookup).
 pub fn lookup_curated_entry(host: &str) -> Option<WhitelistEntry> {
     with_effective(|effective| effective.lookup_curated_entry(host))
@@ -211,6 +273,18 @@ pub fn add_user_domain(domain: &str, label: Option<String>) -> Result<bool, Whit
 /// Remove a user domain from the local overlay.
 pub fn remove_user_domain(domain: &str) -> Result<bool, WhitelistError> {
     with_effective_mut(|effective| effective.remove_user_domain(domain))
+        .ok_or_else(|| WhitelistError::NotInitialized)?
+}
+
+/// Työnantajan admin-lisäys (kirjoittaa `employer-whitelist.json`:iin).
+pub fn add_employer_domain(domain: &str, label: Option<String>) -> Result<bool, WhitelistError> {
+    with_effective_mut(|effective| effective.add_employer_domain(domain, label))
+        .ok_or_else(|| WhitelistError::NotInitialized)?
+}
+
+/// Työnantajan admin-poisto (vain employer-tiedostosta; käyttäjälista ei riitä).
+pub fn remove_employer_domain(domain: &str) -> Result<bool, WhitelistError> {
+    with_effective_mut(|effective| effective.remove_employer_domain(domain))
         .ok_or_else(|| WhitelistError::NotInitialized)?
 }
 

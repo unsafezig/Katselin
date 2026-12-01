@@ -12,7 +12,7 @@ use crate::WhitelistError;
 pub fn normalize_domain(input: &str) -> Result<String, WhitelistError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return Err(WhitelistError::InvalidDomain("tyhjÃ¤ domain".into()));
+        return Err(WhitelistError::InvalidDomain("tyhjä domain".into()));
     }
 
     if trimmed.contains("://") || trimmed.starts_with("//") {

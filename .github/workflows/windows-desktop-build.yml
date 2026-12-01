@@ -82,6 +82,14 @@ jobs:
           Copy-Item -Force $bin dist\
           Copy-Item -Recurse -Force resources dist\resources
 
+          # KOTISATAMA-PATCH: bundlaa whitelist-konfigit exen viereen (desktop-first).
+          # resolve.rs employer_whitelist_candidates() + curated whitelist hakevat
+          # exe-adjacent config/:aa, joten paketoitu build toimii ilman CWD:ta.
+          New-Item -ItemType Directory -Force -Path dist\config | Out-Null
+          foreach ($cfg in @("config\whitelist.json", "config\employer-whitelist.example.json")) {
+            if (Test-Path $cfg) { Copy-Item -Force $cfg dist\config\ }
+          }
+
           $sha = (git rev-parse --short HEAD).Trim()
           $zip = "kotisatama-win11-$sha.zip"
           Compress-Archive -Path dist\* -DestinationPath $zip -Force

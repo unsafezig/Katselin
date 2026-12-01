@@ -19,6 +19,12 @@
 //! - servo:whitelist/remove
 //! - servo:whitelist/commit-remove
 //! - servo:whitelist/list
+//! - servo:tyonantaja
+//! - servo:tyonantaja/add
+//! - servo:tyonantaja/commit-add
+//! - servo:tyonantaja/remove
+//! - servo:tyonantaja/commit-remove
+//! - servo:tyonantaja/list
 //! - servo:blocked
 //! - servo:locale
 //! - servo:preferences
@@ -300,6 +306,121 @@ impl ProtocolHandler for ServoProtocolHandler {
                 let body = serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_owned());
                 json_response(request, body)
             },
+
+            // KOTISATAMA-PATCH: työnantajan admin-lista (paikallinen tiedosto, ei CDN:ää) — 雇主管理名单（本地文件，无CDN）。
+            #[cfg(feature = "kotisatama")]
+            "tyonantaja/list" => {
+                let entries = kotisatama_whitelist::employer_entries();
+                let body = serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_owned());
+                json_response(request, body)
+            },
+
+            #[cfg(feature = "kotisatama")]
+            "tyonantaja/add" => {
+                use kotisatama_whitelist::normalize_domain;
+
+                if !crate::kotisatama::product_profile().can_edit_employer_list() {
+                    return redirect_response(request, "servo:whitelist?error=disabled");
+                }
+
+                let domain = query_param(url.as_url(), "domain");
+                let return_url = query_param(url.as_url(), "return");
+                let domain = match domain.and_then(|domain| normalize_domain(&domain).ok()) {
+                    Some(domain) => domain,
+                    None => return redirect_response(request, "servo:whitelist?error=invalid"),
+                };
+                let token = register_pending_whitelist_change("employer-add", domain.clone(), return_url);
+                whitelist_confirm_response(request, "employer-add", &domain, &token)
+            },
+
+            #[cfg(feature = "kotisatama")]
+            "tyonantaja/commit-add" => {
+                use kotisatama_whitelist::{add_employer_domain, is_navigation_allowed};
+                use url::Url;
+
+                if !crate::kotisatama::product_profile().can_edit_employer_list() {
+                    return redirect_response(request, "servo:whitelist?error=disabled");
+                }
+
+                let domain = query_param(url.as_url(), "domain");
+                let token = query_param(url.as_url(), "token");
+                let pending = match (domain, token) {
+                    (Some(domain), Some(token)) => {
+                        take_pending_whitelist_change("employer-add", &domain, &token)
+                    },
+                    _ => None,
+                };
+                let Some(pending) = pending else {
+                    return redirect_response(request, "servo:whitelist?error=failed");
+                };
+                let redirect = match add_employer_domain(&pending.domain, None) {
+                    Ok(_) => {
+                        crate::kotisatama::reload_search_index();
+                        whitelist_add_redirect(&pending.domain, pending.return_url.as_deref())
+                    },
+                    Err(_) => "servo:whitelist?error=failed".to_owned(),
+                };
+                if let Ok(parsed) = Url::parse(&redirect) {
+                    if parsed.scheme() == "servo" || is_navigation_allowed(&parsed) {
+                        return redirect_response(request, &redirect);
+                    }
+                }
+                redirect_response(request, "servo:whitelist")
+            },
+
+            #[cfg(feature = "kotisatama")]
+            "tyonantaja/remove" => {
+                use kotisatama_whitelist::normalize_domain;
+
+                if !crate::kotisatama::product_profile().can_edit_employer_list() {
+                    return redirect_response(request, "servo:whitelist?error=disabled");
+                }
+
+                let domain = query_param(url.as_url(), "domain");
+                let domain = match domain.and_then(|domain| normalize_domain(&domain).ok()) {
+                    Some(domain) => domain,
+                    None => return redirect_response(request, "servo:whitelist?error=invalid"),
+                };
+                let token =
+                    register_pending_whitelist_change("employer-remove", domain.clone(), None);
+                whitelist_confirm_response(request, "employer-remove", &domain, &token)
+            },
+
+            #[cfg(feature = "kotisatama")]
+            "tyonantaja/commit-remove" => {
+                use kotisatama_whitelist::remove_employer_domain;
+
+                if !crate::kotisatama::product_profile().can_edit_employer_list() {
+                    return redirect_response(request, "servo:whitelist?error=disabled");
+                }
+
+                let domain = query_param(url.as_url(), "domain");
+                let token = query_param(url.as_url(), "token");
+                let pending = match (domain, token) {
+                    (Some(domain), Some(token)) => {
+                        take_pending_whitelist_change("employer-remove", &domain, &token)
+                    },
+                    _ => None,
+                };
+                let Some(pending) = pending else {
+                    return redirect_response(request, "servo:whitelist?error=failed");
+                };
+                match remove_employer_domain(&pending.domain) {
+                    Ok(_) => {
+                        crate::kotisatama::reload_search_index();
+                        redirect_response(request, "servo:whitelist")
+                    },
+                    Err(_) => redirect_response(request, "servo:whitelist?error=failed"),
+                }
+            },
+
+            #[cfg(feature = "kotisatama")]
+            "tyonantaja" => ResourceProtocolHandler::response_for_path(
+                request,
+                done_chan,
+                context,
+                "/my-sites.html",
+            ),
 
             // KOTISATAMA-PATCH: profiilitila JSON-muodossa config.html:lle — 向config.html提供配置文件JSON状态。
             #[cfg(feature = "kotisatama")]
@@ -611,20 +732,25 @@ fn whitelist_confirm_response(
     domain: &str,
     token: &str,
 ) -> Pin<Box<dyn Future<Output = Response> + Send>> {
-    let verb = if action == "remove" {
+    let verb = if action.contains("remove") {
         "Poistetaanko"
     } else {
         "Lisataanko"
     };
-    let description = if action == "remove" {
+    let description = if action == "employer-remove" {
+        "Tama poistaa sivun tyonantajan listalta. Muutos koskee tata laitetta (admin-tiedosto)."
+    } else if action == "employer-add" {
+        "Tama lisää sivun tyonantajan listalle. Muutos koskee tata laitetta (admin-tiedosto, ei CDN:aa)."
+    } else if action == "remove" {
         "Tama poistaa sivun vain omista sivuistasi. Kuratoituja valkoisia sivuja ei voi poistaa."
     } else {
         "Tama sallii sivun vain talla laitteella. Se ei muuta kuratoitua valkoisten sivujen listaa."
     };
-    let path = if action == "remove" {
-        "whitelist/commit-remove"
-    } else {
-        "whitelist/commit-add"
+    let path = match action {
+        "remove" => "whitelist/commit-remove",
+        "employer-add" => "tyonantaja/commit-add",
+        "employer-remove" => "tyonantaja/commit-remove",
+        _ => "whitelist/commit-add",
     };
     let confirm_href = format!(
         "servo:{path}?domain={}&token={}",
